@@ -637,6 +637,19 @@ class _VmapNet(brainstate.nn.Module):
         return self.cell(x) @ self.wout.value
 
 
+class _ModulatedNet(brainstate.nn.Module):
+    """One recurrent cell, whose outputs are its hidden state: every weight is
+    reached through the trace, so a ``ThreeFactor`` gradient is never vacuous."""
+
+    def __init__(self, n_in=N_IN, n_rec=N_REC, seed=0):
+        super().__init__()
+        with brainstate.random.seed_context(seed):
+            self.cell = braintrace.nn.ValinaRNNCell(n_in, n_rec, activation='tanh')
+
+    def update(self, x):
+        return self.cell(x)
+
+
 def _vmap_learner(batch, vjp_method='multi-step', **opts):
     return braintrace.compile(_VmapNet(), 'D_RTRL', jnp.zeros((batch, N_IN)),
                               batch_size=batch, vmap=True,
@@ -825,6 +838,44 @@ class TestVmap:
             assert np.max(np.abs(v)) > 0.0, f'{k} is identically zero -- vacuous'
         _assert_trees_equal(g_second, g_first, rtol=1e-6, atol=1e-7,
                             msg='second call after reset_state vs the first')
+
+    def test_a_keyword_argument_is_mapped_over_the_lanes(self):
+        """``modulator=`` reaches every lane, one value each (#265).
+
+        ``jax.vmap`` maps a keyword argument over axis 0; ``ETraceVmap`` now does
+        too. A batched ``ThreeFactor`` learner given one modulator per lane must
+        give the sum of the gradients of ``batch`` unbatched twins, each run with
+        its own lane's modulator. Before the fix every keyword raised
+        ``NotImplementedError`` (``brainstate.transform.vmap`` takes none).
+        Permuting the modulators is the negative control: a wrapper that gave
+        every lane the same value, or mixed them, would not see the difference.
+        """
+        batch = 3
+        xs, ys = _lane_data(batch)
+        mods = jnp.asarray([0.5, -1.0, 2.0])
+
+        def batched_grad(m):
+            learner = braintrace.compile(_ModulatedNet(), 'three_factor', jnp.zeros((batch, N_IN)),
+                                         batch_size=batch, vmap=True)
+            return learner.etrace_grad(
+                xs, ys, step_fn=lambda i, t: jnp.sum((learner(i, modulator=m) - t) ** 2))
+
+        lane_total = None
+        for j in range(batch):
+            lane = braintrace.compile(_ModulatedNet(), 'three_factor', jnp.zeros((1, N_IN)), batch_size=1)
+            g_lane = lane.etrace_grad(
+                xs[:, j:j + 1], ys[:, j:j + 1],
+                step_fn=lambda i, t, learner=lane, m=mods[j]: jnp.sum((learner(i, modulator=m) - t) ** 2))
+            lane_total = g_lane if lane_total is None else jax.tree.map(
+                lambda a, b: a + b, lane_total, g_lane)
+
+        g_batched = batched_grad(mods)
+        for k, v in _arrays(g_batched).items():
+            assert np.max(np.abs(v)) > 0.0, f'{k} is identically zero -- vacuous'
+        _assert_trees_equal(g_batched, lane_total, rtol=2e-6, atol=1e-6,
+                            msg='batched modulators vs the sum over independent lanes')
+        oracle.assert_gradients_differ(_arrays(batched_grad(mods[jnp.asarray([1, 0, 2])])),
+                                       _arrays(g_batched), min_rel=1e-3)
 
     def test_reset_state_refuses_a_batch_size(self):
         """The lane axis is the vmap's; a ``batch_size`` would add a second one."""
