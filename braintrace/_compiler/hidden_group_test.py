@@ -14,6 +14,7 @@
 # ==============================================================================
 
 
+import functools
 import unittest
 import warnings
 from pprint import pprint
@@ -1213,6 +1214,7 @@ import jax.numpy as jnp
 
 from braintrace import DiagnosticKind, DiagnosticLevel
 from braintrace._compiler.diagnostics import diagnostic_context
+from jax.extend.core.primitives import closed_call_p
 from braintrace._compiler.hidden_group import (
     _transition_contains_while,
     block_diagonal_last_dim,
@@ -1433,6 +1435,133 @@ class TestJacfwdLastDim:
         jaxpr_plain = jax.make_jaxpr(lambda h: jnp.tanh(h))(x).jaxpr
         assert _transition_contains_while(jaxpr_w)
         assert not _transition_contains_while(jaxpr_plain)
+
+
+def _two_state_map(hid):
+    """Position-diagonal map on ``(*varshape, 2)``: both states mix."""
+    a, b = hid[..., 0], hid[..., 1]
+    return jnp.stack([jnp.tanh(a) * b, a + 0.5 * jnp.sin(b)], axis=-1)
+
+
+class _F32AdaptCell(brainstate.nn.Module):
+    """Two float32 hidden states that meet only through derived values, so
+    they form one position-diagonal group with ``num_state = 2``."""
+
+    def __init__(self, n_in=3, n=4):
+        super().__init__()
+        with brainstate.random.seed_context(0):
+            w = 0.5 * brainstate.random.randn(n_in, n)
+        self.W = brainstate.ParamState(jnp.asarray(w, jnp.float32))
+        self.V = brainstate.HiddenState(jnp.zeros(n, jnp.float32))
+        self.a = brainstate.HiddenState(jnp.zeros(n, jnp.float32))
+
+    def update(self, x):
+        V, a = self.V.value, self.a.value
+        thr = 1.0 + 0.5 * a
+        self.V.value = 0.8 * V + braintrace.matmul(x, self.W.value) - 0.3 * jnp.tanh(V - thr)
+        self.a.value = 0.9 * a + 0.1 * V
+        return jax.nn.sigmoid(self.V.value)
+
+
+class _F32WhileSettleCell(brainstate.nn.Module):
+    """Float32 leaky drive followed by a weight-free ``while`` settle (an
+    opaque forward node, so its Jacobian is taken in forward mode).
+    ``twin=True`` hand-composes the loop, for the reverse-mode oracle."""
+
+    def __init__(self, n_in=3, n=4, twin=False):
+        super().__init__()
+        self.twin = twin
+        with brainstate.random.seed_context(0):
+            w = 0.5 * brainstate.random.randn(n_in, n)
+        self.win = brainstate.ParamState(jnp.asarray(w, jnp.float32))
+        self.h = brainstate.HiddenState(jnp.zeros(n, jnp.float32))
+
+    def update(self, x):
+        h_prev = self.h.value
+        pre = braintrace.matmul(x, self.win.value) + 0.8 * h_prev
+        if self.twin:
+            h = h_prev
+            for _ in range(_WHILE_K):  # static composition of the settle step
+                h = _settle_step(h, pre)
+        else:
+            def body(s):
+                i, hh = s
+                return i + 1, _settle_step(hh, pre)
+
+            _, h = jax.lax.while_loop(lambda s: s[0] < _WHILE_K, body, (0, h_prev))
+        self.h.value = h
+        return h
+
+
+class TestFloat32HiddenUnderX64:
+    """Float32 hidden states under ``jax_enable_x64`` (#202): the one-hot
+    basis of the last-dimension Jacobian follows the hidden dtype instead of
+    the default float dtype, so the VJP/JVP sees matching dtypes."""
+
+    @pytest.fixture(autouse=True)
+    def _x64(self):
+        prev = jax.config.read('jax_enable_x64')
+        jax.config.update('jax_enable_x64', True)
+        try:
+            yield
+        finally:
+            jax.config.update('jax_enable_x64', prev)
+
+    @staticmethod
+    def _inputs(n_in=3, steps=6):
+        with brainstate.random.seed_context(1):
+            return jnp.asarray(brainstate.random.rand(steps, n_in), jnp.float32)
+
+    @pytest.mark.parametrize('extract', [jacrev_last_dim, jacfwd_last_dim])
+    @pytest.mark.parametrize('dtype, rtol', [(jnp.float32, 1e-6), (jnp.float64, 1e-12)])
+    def test_helpers_follow_hidden_dtype(self, extract, dtype, rtol):
+        with brainstate.random.seed_context(2):
+            h = jnp.asarray(brainstate.random.rand(5, 2), dtype)
+        assert h.dtype == dtype
+        jac = extract(_two_state_map, h)
+        expect = jax.vmap(jax.jacfwd(_two_state_map))(h)  # [p, out, in]
+        assert jac.dtype == dtype
+        assert jac.shape == (5, 2, 2)
+        np.testing.assert_allclose(np.asarray(jac), np.asarray(expect), rtol=rtol, atol=0)
+
+    def _check_d_rtrl(self, cell_cls, ref_cls, path):
+        from braintrace._testing.oracle import (
+            assert_param_gradients_close,
+            bptt_param_gradients,
+            online_param_gradients_singlestep_naive,
+        )
+        xs = self._inputs()
+        g = online_param_gradients_singlestep_naive(cell_cls, xs, algo_factory=braintrace.D_RTRL)
+        assert g[path].dtype == jnp.float32
+        # D-RTRL is exact on position-diagonal cells: BPTT (on the
+        # hand-composed twin for the while cell) is the oracle.
+        g_ref = bptt_param_gradients(ref_cls, xs)
+        assert float(jnp.abs(g_ref[path]).max()) > 1e-3
+        assert_param_gradients_close(g, g_ref, atol=1e-6, rtol=1e-5)
+        # The same float32 model without x64 gives the same gradient.
+        with jax.enable_x64(False):
+            g32 = online_param_gradients_singlestep_naive(
+                cell_cls, xs, algo_factory=braintrace.D_RTRL)
+        np.testing.assert_allclose(
+            np.asarray(g[path]), np.asarray(g32[path]), rtol=1e-6, atol=1e-8)
+
+    def test_d_rtrl_float32_states(self):
+        cell = _F32AdaptCell()
+        brainstate.nn.init_all_states(cell)
+        _, path_to_group = find_hidden_groups_from_module(cell, self._inputs()[0])
+        group = path_to_group[('V',)]
+        assert path_to_group[('a',)] is group
+        assert group.num_state == 2
+        assert not _transition_contains_while(group.transition_jaxpr)
+        self._check_d_rtrl(_F32AdaptCell, _F32AdaptCell, ('W',))
+
+    def test_d_rtrl_float32_opaque_while(self):
+        cell = _F32WhileSettleCell()
+        brainstate.nn.init_all_states(cell)
+        _, path_to_group = find_hidden_groups_from_module(cell, self._inputs()[0])
+        # The while stays in the transition, so its Jacobian is forward mode.
+        assert _transition_contains_while(path_to_group[('h',)].transition_jaxpr)
+        self._check_d_rtrl(_F32WhileSettleCell, lambda: _F32WhileSettleCell(twin=True), ('win',))
 
 
 class TestWhileOpaqueForwardGroups:
@@ -1665,8 +1794,11 @@ class TestFullPositionJacobian:
 
     def test_forward_mode_matches_reverse(self):
         fn, h = self._fn_and_point()
-        fwd = full_position_jacobian(fn, h, use_forward_mode=True)
-        rev = full_position_jacobian(fn, h)
+        # The two modes agree to atol=1e-6 in full float32; in the TF32 an
+        # Ampere GPU uses for matmuls by default they round differently (#205).
+        with jax.default_matmul_precision('highest'):
+            fwd = full_position_jacobian(fn, h, use_forward_mode=True)
+            rev = full_position_jacobian(fn, h)
         assert u.math.allclose(fwd, rev, atol=1e-6)
 
     def test_multi_axis_varshape_is_preserved(self):
@@ -1774,8 +1906,10 @@ class TestWidenedBlockJacobian:
     def test_forward_mode_agrees_with_reverse_mode(self):
         fn, h = self._fn_and_point()
         nbr, valid = _saturated_snap(h.shape[0])
-        rev = np.asarray(widened_block_jacobian(fn, h, nbr, valid))
-        fwd = np.asarray(widened_block_jacobian(fn, h, nbr, valid, use_forward_mode=True))
+        # Full float32, not TF32: see test_forward_mode_matches_reverse (#205).
+        with jax.default_matmul_precision('highest'):
+            rev = np.asarray(widened_block_jacobian(fn, h, nbr, valid))
+            fwd = np.asarray(widened_block_jacobian(fn, h, nbr, valid, use_forward_mode=True))
         np.testing.assert_allclose(rev, fwd, rtol=1e-6, atol=1e-6)
 
     def test_varshape_with_several_axes_is_preserved(self):
@@ -2131,3 +2265,1201 @@ class TestInputOnlyHiddenInMergedGroup:
         i1, i2 = group.hidden_paths.index(('h1',)), group.hidden_paths.index(('h2',))
         np.testing.assert_allclose(jac[..., i2, i1], 1.0)
         np.testing.assert_allclose(jac[..., i1, i1], 0.5)
+
+
+# ---------------------------------------------------------------------------
+# Issue #201: one equation reading several hidden states directly
+# ---------------------------------------------------------------------------
+
+_SUBSTEPS = 4
+
+
+def _two_state_substep(V, w, drive, h=1.0 / _SUBSTEPS):
+    return V + h * (-V + jnp.tanh(2 * V) - w + drive), w + h * (0.5 * V - w)
+
+
+def _two_state_reference_jacobian(fn, V, w, drive):
+    """Per-position ``[out, in]`` Jacobian of an element-wise two-state map."""
+
+    def pos(hv, d):
+        return jnp.stack(fn(hv[0], hv[1], d))
+
+    return jax.vmap(jax.jacfwd(pos))(jnp.stack([V, w], axis=-1), drive)
+
+
+class _DiffCell(brainstate.nn.Module):
+    """``V - w`` reads both hidden invars in one equation."""
+
+    def __init__(self, n_in=3, n=4):
+        super().__init__()
+        with brainstate.random.seed_context(0):
+            self.W = brainstate.ParamState(0.5 * brainstate.random.randn(n_in, n))
+        self.V = brainstate.HiddenState(jnp.zeros(n))
+        self.w = brainstate.HiddenState(jnp.zeros(n))
+
+    @staticmethod
+    def step(V, w, drive):
+        d = V - w
+        return V + 0.2 * (jnp.tanh(d) + drive), w + 0.2 * d
+
+    def update(self, x):
+        drive = braintrace.matmul(x, self.W.value)
+        self.V.value, self.w.value = self.step(self.V.value, self.w.value, drive)
+        return jax.nn.sigmoid(self.V.value)
+
+
+class _SubstepScanCell(_DiffCell):
+    """Both states integrated in a weight-free substep ``lax.scan``."""
+
+    @staticmethod
+    def step(V, w, drive):
+        def sub(c, _):
+            return _two_state_substep(*c, drive), None
+
+        return jax.lax.scan(sub, (V, w), None, length=_SUBSTEPS)[0]
+
+
+class _SubstepWhileCell(_DiffCell):
+    """Both states integrated in a weight-free fixed-trip ``while_loop``."""
+
+    @staticmethod
+    def step(V, w, drive):
+        def body(s):
+            i, V_, w_ = s
+            return (i + 1, *_two_state_substep(V_, w_, drive))
+
+        _, V, w = jax.lax.while_loop(lambda s: s[0] < _SUBSTEPS, body, (0, V, w))
+        return V, w
+
+
+class _SubstepTwinCell(_DiffCell):
+    """Hand-composed twin of the scan/while cells (reverse-mode oracles)."""
+
+    @staticmethod
+    def step(V, w, drive):
+        for _ in range(_SUBSTEPS):  # static composition of the substep map
+            V, w = _two_state_substep(V, w, drive)
+        return V, w
+
+
+_ROLLED = braintrace.ControlFlowPolicy(hidden_scan_unroll_limit=1)
+
+
+class TestMultiHiddenEquation:
+    """An equation reading several hidden invars joins all their tracers
+    (before #201: "only support one hidden state in a single equation")."""
+
+    def _group(self, cell_cls, primitive):
+        cell = cell_cls()
+        brainstate.nn.init_all_states(cell)
+        x = jnp.ones(3)
+        minfo = braintrace.extract_module_info(cell, x, control_flow=_ROLLED)
+        with diagnostic_context() as reporter:
+            groups, path_to_group = find_hidden_groups_from_minfo(minfo)
+        group, = groups
+        assert group.hidden_paths == [('V',), ('w',)]
+        assert path_to_group[('V',)] is path_to_group[('w',)] is group
+        names = [e.primitive.name for e in group.transition_jaxpr.eqns]
+        assert primitive in names
+        return cell, group, reporter
+
+    @pytest.mark.parametrize('cell_cls, primitive', [
+        (_DiffCell, 'sub'),
+        (_SubstepScanCell, 'scan'),
+        (_SubstepWhileCell, 'while'),
+    ])
+    def test_one_group_and_exact_diagonal_jacobian(self, cell_cls, primitive):
+        cell, group, _ = self._group(cell_cls, primitive)
+        with brainstate.random.seed_context(2):
+            V, w, drive = [brainstate.random.rand(4) for _ in range(3)]
+        input_vals = _constvals_for(group, drive)
+        jac = group.diagonal_jacobian([V, w], input_vals)
+        ref_fn = _SubstepTwinCell.step if cell_cls is not _DiffCell else _DiffCell.step
+        expect = _two_state_reference_jacobian(ref_fn, V, w, drive)
+        assert jac.shape == (4, 2, 2)
+        np.testing.assert_allclose(np.asarray(jac), np.asarray(expect), rtol=1e-5, atol=1e-6)
+        new_V, new_w = group.transition([V, w], input_vals)
+        ref_V, ref_w = ref_fn(V, w, drive)
+        np.testing.assert_allclose(np.asarray(new_V), np.asarray(ref_V), rtol=1e-6)
+        np.testing.assert_allclose(np.asarray(new_w), np.asarray(ref_w), rtol=1e-6)
+
+    def test_opaque_while_is_recorded(self):
+        _, _, reporter = self._group(_SubstepWhileCell, 'while')
+        kinds = [r.kind for r in reporter.records()]
+        assert DiagnosticKind.CONTROL_FLOW_OPAQUE_FWD in kinds
+
+    @pytest.mark.parametrize('cell_cls', [_DiffCell, _SubstepScanCell, _SubstepWhileCell])
+    def test_d_rtrl_matches_twin_or_bptt_f64(self, cell_cls):
+        """D-RTRL is exact on these position-diagonal cells. The while cell
+        has no reverse-mode BPTT, so it is held to its hand-composed twin,
+        which is held to BPTT."""
+        from braintrace._testing.oracle import (
+            assert_param_gradients_close,
+            bptt_param_gradients,
+            online_param_gradients_singlestep_naive,
+        )
+        algo = lambda m: braintrace.D_RTRL(m, control_flow=_ROLLED)
+        with brainstate.environ.context(precision=64):
+            with brainstate.random.seed_context(1):
+                xs = brainstate.random.rand(6, 3)
+            g = online_param_gradients_singlestep_naive(cell_cls, xs, algo_factory=algo)
+            ref_cls = _DiffCell if cell_cls is _DiffCell else _SubstepTwinCell
+            g_ref = bptt_param_gradients(ref_cls, xs)
+            assert float(jnp.abs(g_ref[('W',)]).max()) > 1e-3
+            assert_param_gradients_close(g, g_ref, atol=0, rtol=1e-10)
+
+
+class _SharedScalarCell(brainstate.nn.Module):
+    """``V`` (4,) and a shared ``g`` (1,) coupled through ``V - g``: the two
+    states cannot form one group (different varshape). With ``n_g=n``, ``g``
+    is per neuron and follows ``V`` element-wise; the states then form one
+    group."""
+
+    def __init__(self, k=None, derived=False, n_in=3, n=4, n_g=1):
+        super().__init__()
+        self.k, self.derived = k, derived
+        with brainstate.random.seed_context(0):
+            self.W = brainstate.ParamState(0.5 * brainstate.random.randn(n_in, n))
+        self.V = brainstate.HiddenState(jnp.zeros(n))
+        self.g = brainstate.HiddenState(jnp.zeros(n_g))
+
+    @staticmethod
+    def _sub(V, g, drive, h):
+        V = V + h * (-(V - g) + jnp.tanh(2 * (V - g)) + drive)
+        target = jnp.mean(V, keepdims=True) if g.shape != V.shape else V
+        return V, g + h * (-g + target)
+
+    def update(self, x):
+        drive = braintrace.matmul(x, self.W.value)
+        V, g = self.V.value, self.g.value
+        if self.derived:
+            V = V * 1.0  # V reaches `V - g` as a derived value (pre-#201 path)
+        if self.k is None:
+            V, g = self._sub(V, g, drive, 0.3)
+        else:
+            def sub(c, _):
+                return self._sub(*c, drive, 1.0 / self.k), None
+
+            (V, g), _ = jax.lax.scan(sub, (V, g), None, length=self.k)
+        self.V.value, self.g.value = V, g
+        return jax.nn.sigmoid(self.V.value)
+
+
+class _LayerV(brainstate.nn.Module):
+    def __init__(self, n=4):
+        super().__init__()
+        self.V = brainstate.HiddenState(jnp.zeros(n))
+
+
+class _TwoLayerDirectRead(brainstate.nn.Module):
+    """``layers.0.V - layers.1.V`` in one equation: same varshape, different
+    recurrence layers."""
+
+    def __init__(self, n_in=3, n=4):
+        super().__init__()
+        with brainstate.random.seed_context(0):
+            self.W = brainstate.ParamState(0.5 * brainstate.random.randn(n_in, n))
+        self.layers = [_LayerV(n), _LayerV(n)]
+
+    def update(self, x):
+        V0, V1 = self.layers[0].V.value, self.layers[1].V.value
+        d = V0 - V1
+        self.layers[0].V.value = V0 + 0.2 * (jnp.tanh(V0) + braintrace.matmul(x, self.W.value))
+        self.layers[1].V.value = V1 + 0.2 * d
+        return jax.nn.sigmoid(self.layers[1].V.value)
+
+
+class TestHiddenCouplingDropped:
+    """Two hidden states that cannot share a group (review of #203, S2): a
+    direct read of both in one equation raises, as before #201; a coupling
+    through a derived value is reported, where it used to be silent."""
+
+    @pytest.mark.parametrize('kwargs', [dict(), dict(k=17)], ids=['direct', 'scan17'])
+    def test_direct_read_raises(self, kwargs):
+        cell = _SharedScalarCell(**kwargs)
+        brainstate.nn.init_all_states(cell)
+        with pytest.raises(ValueError, match='cannot share one hidden group') as info:
+            braintrace.compile_etrace_graph(cell, jnp.zeros(3))
+        msg = str(info.value)
+        for part in ("('V',) (varshape (4,))", "('g',) (varshape (1,))",
+                     'online gradient would be wrong', 'same varshape',
+                     'HiddenGroupState'):
+            assert part in msg
+
+    def test_direct_read_across_layers_raises(self):
+        cell = _TwoLayerDirectRead()
+        brainstate.nn.init_all_states(cell)
+        with pytest.raises(ValueError, match='different recurrence layers') as info:
+            braintrace.compile_etrace_graph(cell, jnp.zeros(3))
+        msg = str(info.value)
+        assert "('layers', 0, 'V')" in msg and "('layers', 1, 'V')" in msg
+        assert 'one recurrence layer' in msg
+
+    def test_derived_read_warns(self):
+        cell = _SharedScalarCell(derived=True)
+        brainstate.nn.init_all_states(cell)
+        with pytest.warns(UserWarning, match='cannot share its hidden group'):
+            graph = braintrace.compile_etrace_graph(cell, jnp.zeros(3))
+        recs = [r for r in graph.diagnostics if r.kind is DiagnosticKind.HIDDEN_COUPLING_DROPPED]
+        assert {r.context['hidden_path'] for r in recs} == {('V',), ('g',)}
+        assert all(r.level is DiagnosticLevel.WARNING for r in recs)
+        by_path = {r.context['hidden_path']: r.context['dropped'] for r in recs}
+        assert list(by_path[('V',)]) == [('g',)]
+        assert 'varshape' in by_path[('V',)][('g',)]
+        assert sorted(gr.hidden_paths for gr in graph.hidden_groups) == [[('V',)], [('g',)]]
+
+    def test_the_dropped_term_moves_d_rtrl_off_bptt(self):
+        # The warning is not noise: without the cross-group term the exact
+        # algorithm no longer matches BPTT on this model.
+        from braintrace._testing.oracle import (
+            assert_gradients_differ,
+            bptt_param_gradients,
+            online_param_gradients_singlestep_naive,
+        )
+        make = functools.partial(_SharedScalarCell, derived=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            with brainstate.environ.context(precision=64):
+                with brainstate.random.seed_context(1):
+                    xs = brainstate.random.rand(6, 3)
+                g = online_param_gradients_singlestep_naive(make, xs, algo_factory=braintrace.D_RTRL)
+                g_bptt = bptt_param_gradients(make, xs)
+                assert_gradients_differ(g, g_bptt, min_rel=1e-3)
+
+    def test_same_shape_multi_state_scan_compiles_and_matches_bptt(self):
+        # The #201 case: a same-shape multi-state substep scan beyond the
+        # unroll limit forms one group and stays exact.
+        from braintrace._testing.oracle import (
+            assert_param_gradients_close,
+            bptt_param_gradients,
+            online_param_gradients_singlestep_naive,
+        )
+        make = functools.partial(_SharedScalarCell, k=17, n_g=4)
+        cell = make()
+        brainstate.nn.init_all_states(cell)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', UserWarning)
+            graph = braintrace.compile_etrace_graph(cell, jnp.zeros(3))
+        assert [gr.hidden_paths for gr in graph.hidden_groups] == [[('V',), ('g',)]]
+        assert not [r for r in graph.diagnostics
+                    if r.kind is DiagnosticKind.HIDDEN_COUPLING_DROPPED]
+        with brainstate.environ.context(precision=64):
+            with brainstate.random.seed_context(1):
+                xs = brainstate.random.rand(6, 3)
+            g = online_param_gradients_singlestep_naive(make, xs, algo_factory=braintrace.D_RTRL)
+            g_bptt = bptt_param_gradients(make, xs)
+            assert_param_gradients_close(g, g_bptt, atol=0, rtol=1e-10)
+
+    def test_same_shape_coupling_is_not_reported(self):
+        cell = _DiffCell()
+        brainstate.nn.init_all_states(cell)
+        graph = braintrace.compile_etrace_graph(cell, jnp.ones(3))
+        assert not [r for r in graph.diagnostics
+                    if r.kind is DiagnosticKind.HIDDEN_COUPLING_DROPPED]
+
+
+# ---------------------------------------------------------------------------
+# #213: a dot_general over a HiddenGroupState's state axis is not recurrent mixing
+# ---------------------------------------------------------------------------
+
+class _ChannelCell(brainstate.nn.Module):
+    """A membrane ``V`` (n,) driven by the total of K channels ``I`` (one (n, K)
+    ``HiddenGroupState``, or K (n,) ``HiddenState``\\ s for ``'separate'``).
+
+    Channel 0 gets ``x @ W_in`` and channel 1 gets ``r @ W_rec`` (both
+    ``braintrace.matmul``), with ``r = sigmoid(V)`` of the previous step, or a
+    feed-forward input. ``total`` names how ``V`` reads the channels (#213).
+    """
+
+    def __init__(self, total='sum', recurrent=True, n_in=3, n=4, k=2):
+        super().__init__()
+        self.total, self.recurrent, self.n, self.k = total, recurrent, n, k
+        rng = np.random.default_rng(0)
+        self.W_in = brainstate.ParamState(jnp.asarray(rng.normal(0., 1., (n_in, n))))
+        self.W_rec = brainstate.ParamState(jnp.asarray(rng.normal(0., 1., (n, n))))
+        self.decay = jnp.asarray(rng.uniform(.5, .9, (n, k)))
+        self.C = jnp.asarray(rng.uniform(.5, 1.5, (k, n)))
+        self.V = brainstate.HiddenState(jnp.zeros(n))
+        if total == 'separate':
+            self.I = [brainstate.HiddenState(jnp.zeros(n)) for _ in range(k)]
+        else:
+            self.I = brainstate.HiddenGroupState(jnp.zeros((n, k)))
+
+    def _total(self, I):
+        t, k, n = self.total, self.k, self.n
+        if t == 'sum':
+            return jnp.sum(I, axis=-1)
+        if t == 'dot':  # contracts the state axis only
+            return I @ jnp.ones(k)
+        if t == 'sq_sum':
+            return jnp.sum(I * I, axis=-1)
+        if t == 'sq_einsum':  # both operands hidden; positions are paired batch dims
+            return jnp.einsum('nk,nk->n', I, I)
+        if t == 'cw_sum':
+            return jnp.sum(I * self.C.T, axis=-1)
+        # the position axis of I is the second batch dim: out[k, i] = I[i, k] * C[k, i]
+        out = jax.lax.dot_general(I, self.C, (((), ()), ((1, 0), (0, 1))))
+        if t == 'cw_batch':
+            return jnp.sum(out, axis=0)
+        if t == 'cw_batch_dot':  # contracts out's axis 1, its position axis (needs k == n)
+            return jnp.ones(k) * (out @ jnp.ones(n))
+        if t == 'transposed':  # I.T @ c contracts the position axis (needs k == n)
+            return I.T @ jnp.ones(n)
+        if t == 'sliced':  # a slice: the layout is not proven
+            return I[:, :1] @ jnp.ones(1)
+        if t == 'outer':  # out[i, m] = I_prev[i] . I_prev[m]: positions are not paired
+            return jax.lax.dot_general(self.I_prev, self.I_prev, (((1,), (1,)), ((), ()))).sum(-1)
+        raise ValueError(t)
+
+    def update(self, x):
+        n, k = self.n, self.k
+        self.I_prev = None if self.total == 'separate' else self.I.value
+        r = jax.nn.sigmoid(self.V.value) if self.recurrent else jnp.tile(x, n)[:n]
+        E = [braintrace.matmul(x, self.W_in.value), braintrace.matmul(r, self.W_rec.value)]
+        if self.total == 'separate':
+            for j in range(k):
+                self.I[j].value = self.I[j].value * self.decay[:, j] + E[j % 2]
+            tot = sum(self.I[j].value for j in range(k))
+        else:
+            I = self.I.value * self.decay + jnp.stack([E[j % 2] for j in range(k)], axis=-1)
+            self.I.value = I
+            tot = self._total(I)
+        self.V.value = 0.8 * self.V.value + tot
+        return jax.nn.sigmoid(self.V.value)
+
+
+def _channel_graph(**kwargs):
+    cell = _ChannelCell(**kwargs)
+    brainstate.nn.init_all_states(cell)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        graph = braintrace.compile_etrace_graph(cell, jnp.zeros(3))
+    groups = sorted(sorted(g.hidden_paths) for g in graph.hidden_groups)
+    assumed = [r for r in graph.diagnostics if r.kind is DiagnosticKind.RECURRENT_MIXING_ASSUMED]
+    return groups, assumed
+
+
+def _channel_grads(algorithm, steps=30, vjp_method='single-step', **kwargs):
+    with brainstate.environ.context(precision=64):
+        cell = _ChannelCell(**kwargs)
+        brainstate.nn.init_all_states(cell)
+        rng = np.random.default_rng(1)
+        xs = jnp.asarray(rng.uniform(0, 1, (steps, 3)))
+        ys = jnp.asarray(rng.uniform(0, 1, (steps, cell.n)))
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            learner = braintrace.compile(cell, algorithm, xs[0], vjp_method=vjp_method)
+            g = learner.etrace_grad(
+                xs, ys, step_fn=lambda x, y: jnp.mean((learner(x) - y) ** 2),
+                weights={'W_in': cell.W_in, 'W_rec': cell.W_rec}, reduction='sum')
+        return {key: np.asarray(v) for key, v in g.items()}
+
+
+def _assert_grads_equal(a, b):
+    for key in a:
+        np.testing.assert_allclose(a[key], b[key], rtol=1e-12, atol=1e-14, err_msg=key)
+
+
+_ONE_GROUP = [[('I',), ('V',)]]
+_SPLIT = [[('I',)], [('V',)]]
+
+
+class TestStateAxisContraction:
+    """#213: a ``dot_general`` that contracts only a ``HiddenGroupState``'s state
+    axis couples no positions, so it stays in the hidden-to-hidden transition,
+    like ``jnp.sum(..., axis=-1)``. A dot whose position layout is not proven
+    stays a boundary, as before, and is reported (``RECURRENT_MIXING_ASSUMED``)."""
+
+    @pytest.mark.parametrize('recurrent', [True, False], ids=['recurrent', 'feedforward'])
+    @pytest.mark.parametrize('algorithm', ['eprop', 'd_rtrl'])
+    def test_state_axis_dot_equals_the_sum(self, algorithm, recurrent):
+        groups, assumed = _channel_graph(total='dot', recurrent=recurrent)
+        assert groups == _ONE_GROUP and not assumed
+        g_dot = _channel_grads(algorithm, total='dot', recurrent=recurrent)
+        _assert_grads_equal(g_dot, _channel_grads(algorithm, total='sum', recurrent=recurrent))
+        # Single-step, V's read of the new channels is cut only for the separate
+        # states (elementwise adds); a read of a group state's slots (a sum or a
+        # dot over its state axis) is not proven position-preserving, so those
+        # graphs keep the total derivative (#239; slot reads are follow-up work
+        # under #233). Multi-step builds no perturbation: all three agree.
+        _assert_grads_equal(_channel_grads(algorithm, total='dot', recurrent=recurrent, vjp_method='multi-step'),
+                            _channel_grads(algorithm, total='separate', recurrent=recurrent,
+                                           vjp_method='multi-step'))
+
+    def test_paired_position_batch_dims_stay_in_the_group(self):
+        groups, assumed = _channel_graph(total='sq_einsum')
+        assert groups == _ONE_GROUP and not assumed
+        _assert_grads_equal(_channel_grads('d_rtrl', total='sq_einsum'),
+                            _channel_grads('d_rtrl', total='sq_sum'))
+
+    def test_position_axis_as_a_non_leading_batch_dim(self):
+        # In the dot it couples no positions, so it stays in the transition ...
+        groups, assumed = _channel_graph(total='cw_batch')
+        assert groups == _ONE_GROUP and not assumed
+        _assert_grads_equal(_channel_grads('d_rtrl', total='cw_batch'),
+                            _channel_grads('d_rtrl', total='cw_sum'))
+        # ... and its output (k, n) has the positions on axis 1, not leading: with
+        # k == n, a dot over that axis couples them and stays a boundary.
+        groups, assumed = _channel_graph(total='cw_batch_dot', k=4)
+        assert groups == _SPLIT and not assumed
+
+    def test_contraction_over_positions_stays_excluded(self):
+        # I.T @ c with k == n: shape alone cannot tell the axes apart; the
+        # transpose moves the positions to axis 1, which the dot contracts.
+        groups, assumed = _channel_graph(total='transposed', k=4)
+        assert groups == _SPLIT and not assumed
+
+    def test_unproven_layout_is_reported(self):
+        groups, assumed = _channel_graph(total='sliced')
+        assert groups == _SPLIT
+        (rec,) = assumed
+        assert rec.level is DiagnosticLevel.WARNING
+        assert rec.hidden_paths == (('I',),)
+        assert rec.context['op_name'] == 'dot_general'
+        assert rec.context['operand_shapes'] == [(4, 1)]
+        assert 'jnp.sum' in rec.message
+        with pytest.warns(UserWarning, match='could not be proven'):
+            cell = _ChannelCell(total='sliced')
+            brainstate.nn.init_all_states(cell)
+            braintrace.compile_etrace_graph(cell, jnp.zeros(3))
+
+    def test_unpaired_hidden_operands_stay_excluded(self):
+        # Both operands are the state itself, but position i meets every
+        # position m: an outer product over positions is not within-position.
+        groups, assumed = _channel_graph(total='outer')
+        assert groups == _SPLIT
+        (rec,) = assumed
+        assert rec.hidden_paths == (('I',),) and rec.context['operand_shapes'] == [(4, 2), (4, 2)]
+
+    def test_recurrent_weight_dot_is_excluded_quietly(self):
+        class _Reservoir(brainstate.nn.Module):
+            def __init__(self):
+                super().__init__()
+                with brainstate.random.seed_context(0):
+                    self.w_in = brainstate.ParamState(brainstate.random.randn(3, 4))
+                    self.w_rec = brainstate.random.randn(4, 4)
+                self.h = brainstate.HiddenState(jnp.zeros(4))
+
+            def update(self, x):
+                self.h.value = jnp.tanh(self.h.value @ self.w_rec
+                                        + braintrace.matmul(x, self.w_in.value))
+                return self.h.value
+
+        class _ConcatCell(_Reservoir):
+            def update(self, x):  # the LoRA / GRU form: [x, h] @ W
+                xh = jnp.concatenate([x, self.h.value])
+                self.h.value = jnp.tanh(xh @ jnp.ones((7, 4))
+                                        + braintrace.matmul(x, self.w_in.value))
+                return self.h.value
+
+        for cls in (_Reservoir, _ConcatCell):
+            cell = cls()
+            brainstate.nn.init_all_states(cell)
+            graph = braintrace.compile_etrace_graph(cell, jnp.zeros(3))
+            (group,) = graph.hidden_groups
+            assert 'dot_general' not in {e.primitive.name for e in group.transition_jaxpr.eqns}
+            assert not [r for r in graph.diagnostics
+                        if r.kind is DiagnosticKind.RECURRENT_MIXING_ASSUMED]
+
+    def test_include_recurrent_mixing_traces_every_dot(self):
+        for total in ('dot', 'transposed'):
+            cell = _ChannelCell(total=total, k=4)
+            brainstate.nn.init_all_states(cell)
+            groups, _ = find_hidden_groups_from_module(cell, jnp.zeros(3), include_recurrent_mixing=True)
+            assert sorted(sorted(g.hidden_paths) for g in groups) == _ONE_GROUP
+
+
+class _ReadThroughDot(brainstate.nn.Module):
+    """h1 reads the new h0 elementwise; h2 reads the new h1 through a
+    ``dot_general`` (a constant 3x3 matrix) and the new h0 elementwise."""
+
+    def __init__(self):
+        super().__init__()
+        self.W = braintrace.nn.Linear(3, 3)
+
+    def init_state(self, batch_size=None, **kwargs):
+        for i in range(3):
+            setattr(self, f'h{i}', brainstate.HiddenState(0.3 * (i + 1) * jnp.ones((batch_size, 3))))
+
+    def update(self, x):
+        self.h0.value = 0.8 * self.h0.value + jnp.tanh(self.W(x))
+        self.h1.value = 0.5 * self.h1.value + jnp.tanh(self.h0.value)
+        mix = jnp.asarray(np.linspace(0.1, 0.9, 9).reshape(3, 3), self.h1.value.dtype)
+        self.h2.value = 0.5 * self.h2.value + self.h1.value @ mix + 0.1 * jnp.tanh(self.h0.value)
+        return self.h2.value
+
+
+class TestCarriedVars:
+    """``HiddenGroup.carried_vars`` (#239): the values the transition computes.
+    Whether they keep positions is the planner's separate proof."""
+
+    @staticmethod
+    def _group(include_recurrent_mixing):
+        cell = _ReadThroughDot()
+        brainstate.nn.init_all_states(cell, batch_size=1)
+        groups, _ = find_hidden_groups_from_module(
+            cell, jnp.ones((1, 3)), include_recurrent_mixing=include_recurrent_mixing)
+        (group,) = groups
+        return group
+
+    @staticmethod
+    def _outvars(group, name):
+        return {ov for e in group.transition_jaxpr.eqns if e.primitive.name == name for ov in e.outvars}
+
+    def test_diagonal_transition_leaves_the_dot_out(self):
+        group = self._group(False)
+        assert self._outvars(group, 'dot_general') == set()
+        carried = group.carried_vars()
+        assert self._outvars(group, 'tanh') and self._outvars(group, 'tanh') <= carried
+        assert carried == {ov for e in group.transition_jaxpr.eqns for ov in e.outvars}
+
+    def test_coupled_transition_holds_the_dot(self):
+        group = self._group(True)
+        dot = self._outvars(group, 'dot_general')
+        assert dot and dot <= group.carried_vars()
+
+    def test_stop_gradient_is_a_boundary_in_both_modes(self):
+        class _Detached(_ReadThroughDot):
+            def update(self, x):
+                self.h0.value = 0.8 * self.h0.value + jnp.tanh(self.W(x))
+                self.h1.value = 0.5 * self.h1.value + jax.lax.stop_gradient(jnp.tanh(self.h0.value))
+                return self.h1.value
+
+        for mode in (False, True):
+            cell = _Detached()
+            brainstate.nn.init_all_states(cell, batch_size=1)
+            groups, _ = find_hidden_groups_from_module(cell, jnp.ones((1, 3)), include_recurrent_mixing=mode)
+            for group in groups:
+                assert 'stop_gradient' not in {e.primitive.name for e in group.transition_jaxpr.eqns}
+
+
+_DENSE33 = np.linspace(0.1, 0.9, 9).reshape(3, 3) / 2
+
+
+def _dense33(a):
+    return a @ jnp.asarray(_DENSE33, a.dtype)
+
+
+@jax.custom_jvp
+def _cj_dense33(a):
+    return _dense33(a)
+
+
+@_cj_dense33.defjvp
+def _cj_dense33_jvp(primals, tangents):
+    return _dense33(primals[0]), _dense33(tangents[0])
+
+
+@jax.custom_jvp
+def _cj_tanh(a):
+    return jnp.tanh(a)
+
+
+@_cj_tanh.defjvp
+def _cj_tanh_jvp(primals, tangents):
+    return jnp.tanh(primals[0]), tangents[0] * 1.5 / (1 + primals[0] ** 2)
+
+
+@jax.custom_jvp
+def _cj_rule_dense33(a):
+    """Elementwise primal; the JVP rule mixes positions (the derivative a
+    trace takes through the call is the rule's)."""
+    return jnp.tanh(a)
+
+
+@_cj_rule_dense33.defjvp
+def _cj_rule_dense33_jvp(primals, tangents):
+    return jnp.tanh(primals[0]), _dense33(tangents[0])
+
+
+@jax.custom_jvp
+def _cj_jit_dense33(a):
+    """A ``jit`` the canonicalizer does not inline: inside a custom_jvp body."""
+    return jax.jit(_dense33)(a)
+
+
+@_cj_jit_dense33.defjvp
+def _cj_jit_dense33_jvp(primals, tangents):
+    return jax.jit(_dense33)(primals[0]), jax.jit(_dense33)(tangents[0])
+
+
+@jax.custom_vjp
+def _cv_dense33(a):
+    return _dense33(a)
+
+
+_cv_dense33.defvjp(
+    lambda a: (_dense33(a), None),
+    lambda _, g: (g @ jnp.asarray(_DENSE33.T, g.dtype),),
+)
+
+
+@jax.custom_vjp
+def _cv_bwd_dense33(a):
+    """Elementwise primal; the backward rule mixes positions."""
+    return jnp.tanh(a)
+
+
+_cv_bwd_dense33.defvjp(
+    lambda a: (jnp.tanh(a), a),
+    lambda a, g: (g @ jnp.asarray(_DENSE33.T, g.dtype),),
+)
+
+
+@jax.custom_vjp
+def _cv_opaque(a):
+    """Elementwise primal; a backward rule that cannot be traced (it leaves JAX)."""
+    return jnp.tanh(a)
+
+
+_cv_opaque.defvjp(lambda a: (jnp.tanh(a), a), lambda a, g: (jnp.asarray(np.asarray(g)),))
+
+
+@jax.custom_vjp
+def _cv_tanh(a):
+    return jnp.tanh(a)
+
+
+_cv_tanh.defvjp(lambda a: (jnp.tanh(a), a), lambda a, g: (g * (1 - jnp.tanh(a) ** 2),))
+
+
+def _closed_call(f):
+    """``f`` as a ``closed_call`` equation, which no pass inlines."""
+
+    def call(a):
+        closed = jax.make_jaxpr(f)(a)
+        params = closed_call_p.get_bind_params({'call_jaxpr': closed})
+        # JAX 0.9 passes wrapped subfunctions positionally.
+        if isinstance(params, tuple):
+            subfuns, params = params
+            (out,) = closed_call_p.bind(*subfuns, a, **params)
+        else:
+            (out,) = closed_call_p.bind(a, **params)
+        return out
+
+    return call
+
+
+_CLOSED_CALL = closed_call_p.name  # 'eval_jaxpr' in jax >= 0.7
+
+_PERM3 = np.array([1, 2, 0])
+
+
+def _perm(a):
+    return a[..., _PERM3]
+
+
+def _roll(a):
+    return jnp.roll(a, 1, axis=-1)
+
+
+def _mean_mix(a):
+    return a * jnp.mean(a, axis=-1, keepdims=True)
+
+
+def _scatter_set_perm(a):
+    """Writes ``a`` into itself at permuted positions: the updates move."""
+    return a.at[..., _PERM3].set(a)
+
+
+def _scatter_add_const(a):
+    """Adds a constant at one position: the operand keeps its positions."""
+    return a.at[..., 0].add(1.)
+
+
+def _cjvp(primal, rule):
+    """A custom_jvp of ``primal`` whose JVP rule is the JVP of ``rule``."""
+
+    @jax.custom_jvp
+    def f(a):
+        return primal(a)
+
+    f.defjvp(lambda p, t: (primal(p[0]), jax.jvp(rule, (p[0],), (t[0],))[1]))
+    return f
+
+
+def _cjvp_reapplied(inner):
+    """A custom_jvp of ``inner`` whose JVP rule applies ``inner`` to the tangent."""
+
+    @jax.custom_jvp
+    def f(a):
+        return inner(a)
+
+    f.defjvp(lambda p, t: (inner(p[0]), inner(t[0])))
+    return f
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _app(f, x):
+    """JAX's documented ``app(f, x)``: one rule for every ``f``."""
+    return f(x)
+
+
+@_app.defjvp
+def _app_jvp(f, primals, tangents):
+    return jax.jvp(f, primals, tangents)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(1,))
+def _by_kind(x, kind):
+    """One body for every ``kind``; the rule picks by the string."""
+    return jnp.tanh(x)
+
+
+@_by_kind.defjvp
+def _by_kind_jvp(kind, primals, tangents):
+    return jnp.tanh(primals[0]), tangents[0] if kind == 'id' else _roll(tangents[0])
+
+
+def _bwd_by_kind(kind, a, g):
+    return (g if kind == 'id' else _roll(g)),
+
+
+def _cv_partial(kind):
+    """A custom_vjp whose backward function is a ``partial`` of one function."""
+
+    @jax.custom_vjp
+    def f(a):
+        return jnp.tanh(a)
+
+    f.defvjp(lambda a: (jnp.tanh(a), a), functools.partial(_bwd_by_kind, kind))
+    return f
+
+
+_CV_ID, _CV_ROLL = _cv_partial('id'), _cv_partial('roll')
+
+
+class _TwoCalls(brainstate.nn.Module):
+    """``h`` recurs through two calls that share a rule, one keeping positions
+    (``keep``) and one not (``mix``), in the order given."""
+
+    calls = ()
+
+    def __init__(self):
+        super().__init__()
+        with brainstate.random.seed_context(0):
+            self.W = braintrace.nn.Linear(3, 3)
+
+    def init_state(self, batch_size=None, **kwargs):
+        self.h = brainstate.HiddenState(0.3 * jnp.ones((batch_size, 3)))
+
+    def update(self, x):
+        h = self.h.value
+        self.h.value = 0.5 * h + sum(0.3 * c(h) for c in type(self).calls) + self.W(x)
+        return self.h.value
+
+
+def _shared_rule(primals, tangents):
+    return jnp.tanh(primals[0]), tangents[0]
+
+
+def _cj_shared_rule(primal):
+    """A custom_jvp of ``primal`` with one module-level rule for every primal."""
+    f = jax.custom_jvp(primal)
+    f.defjvp(_shared_rule)
+    return f
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _gather_by(idx, x):
+    """``x[..., idx]``; one body text for every ``idx``: a closed-over constant."""
+    return x[..., jnp.asarray(idx)]
+
+
+@_gather_by.defjvp
+def _gather_by_jvp(idx, primals, tangents):
+    return _gather_by(idx, primals[0]), tangents[0][..., jnp.asarray(idx)]
+
+
+# name -> (call keeping positions, call that does not); both share one rule
+_SHARED_RULE = {
+    'custom_jvp-shared-rule-two-bodies': (_cj_shared_rule(jnp.tanh), _cj_shared_rule(_roll)),
+    'custom_jvp-shared-rule-two-bodies': (_cj_shared_rule(jnp.tanh), _cj_shared_rule(_roll)),
+    'app-nondiff-function': (lambda h: _app(jnp.tanh, h), lambda h: _app(_roll, h)),
+    'custom_jvp-nondiff-string': (lambda h: _by_kind(h, 'id'), lambda h: _by_kind(h, 'roll')),
+    'custom_vjp-partial-bwd': (_CV_ID, _CV_ROLL),
+}
+
+
+def _while2(inner):
+    """Two steps of ``inner`` in a while loop (not unrolled: dynamic bounds)."""
+
+    def f(h):
+        return jax.lax.while_loop(lambda c: c[0] < 2, lambda c: (c[0] + 1, 0.5 * inner(c[1])), (0, h))[1]
+
+    return f
+
+
+def _barrier(a):
+    """An identity whose JVP passes the tangent through an optimization barrier
+    (brainspike's ``ad_fusion_barrier``)."""
+
+    @jax.custom_jvp
+    def f(x):
+        return x
+
+    f.defjvp(lambda p, t: (jax.lax.optimization_barrier(p[0]), jax.lax.optimization_barrier(t[0])))
+    return f(a)
+
+
+@jax.custom_jvp
+def _spike(v):
+    """A surrogate-gradient spike: a step, with a sigmoid' derivative."""
+    return (v > 0.).astype(v.dtype)
+
+
+@_spike.defjvp
+def _spike_jvp(primals, tangents):
+    (v,), (dv,) = primals, tangents
+    sg = jax.nn.sigmoid(4. * v)
+    return _spike(v), dv * 4. * sg * (1. - sg)
+
+
+class _CallRecurrence(brainstate.nn.Module):
+    """h recurs through ``call(h)``, a call-like equation the canonicalizer
+    does not inline."""
+
+    call = staticmethod(_dense33)
+
+    def __init__(self):
+        super().__init__()
+        with brainstate.random.seed_context(0):  # one weight for every instance
+            self.W = braintrace.nn.Linear(3, 3)
+
+    def init_state(self, batch_size=None, **kwargs):
+        self.h = brainstate.HiddenState(0.3 * jnp.ones((batch_size, 3)))
+
+    def update(self, x):
+        self.h.value = 0.5 * self.h.value + type(self).call(self.h.value) + self.W(x)
+        return self.h.value
+
+
+# name -> (call, primitive of the outermost call equation, mixes positions)
+_CALLS = {
+    'custom_jvp-dense': (_cj_dense33, 'custom_jvp_call', True),
+    'custom_jvp-rule-dense': (_cj_rule_dense33, 'custom_jvp_call', True),
+    'custom_jvp-jit-dense': (_cj_jit_dense33, 'custom_jvp_call', True),
+    'custom_vjp-dense': (_cv_dense33, 'custom_vjp_call', True),
+    'custom_vjp-bwd-dense': (_cv_bwd_dense33, 'custom_vjp_call', True),
+    # fails closed: a derivative that cannot be traced is not proven diagonal
+    'custom_vjp-opaque': (_cv_opaque, 'custom_vjp_call', True),
+    'checkpoint-dense': (jax.checkpoint(_dense33), 'remat2', True),
+    'checkpoint-jit-dense': (jax.checkpoint(jax.jit(_dense33)), 'remat2', True),
+    'closed_call-dense': (_closed_call(_dense33), _CLOSED_CALL, True),
+    # two deep: the mixing is in the JVP rule of a custom_jvp inside a checkpoint
+    'checkpoint-jit-custom_jvp-rule-dense': (
+        jax.checkpoint(jax.jit(_cj_rule_dense33)), 'remat2', True),
+    # not only a matmul: any equation the allow-list does not prove (review of #249)
+    'custom_jvp-perm': (_cjvp(_perm, _perm), 'custom_jvp_call', True),
+    'custom_jvp-rule-gather': (_cjvp(jnp.tanh, _perm), 'custom_jvp_call', True),
+    'checkpoint-roll': (jax.checkpoint(_roll), 'remat2', True),
+    'checkpoint-tanh-then-perm': (jax.checkpoint(lambda a: _perm(jnp.tanh(a))), 'remat2', True),
+    'checkpoint-mean': (jax.checkpoint(_mean_mix), 'remat2', True),
+    'closed_call-roll': (_closed_call(_roll), _CLOSED_CALL, True),
+    'checkpoint-scatter-set-perm': (jax.checkpoint(_scatter_set_perm), 'remat2', True),
+    # a call in a loop body, its mixing only in a JVP rule
+    'while-custom_jvp-rule-dense': (_while2(_cj_rule_dense33), 'while', True),
+    'while-checkpoint-perm': (_while2(jax.checkpoint(_perm)), 'while', True),
+    'custom_jvp-elementwise': (_cj_tanh, 'custom_jvp_call', False),
+    'checkpoint-scatter-add-const': (jax.checkpoint(_scatter_add_const), 'remat2', False),
+    'checkpoint-cond-elementwise': (
+        jax.checkpoint(lambda a: jax.lax.cond(jnp.sum(a) > 0., jnp.tanh, jnp.sin, a)), 'remat2', False),
+    'custom_jvp-barrier': (_barrier, 'custom_jvp_call', False),
+    'while-custom_jvp-elementwise': (_while2(_cj_tanh), 'while', False),
+    'custom_jvp-spike': (_spike, 'custom_jvp_call', False),
+    'custom_vjp-elementwise': (_cv_tanh, 'custom_vjp_call', False),
+    'checkpoint-elementwise': (jax.checkpoint(jnp.tanh), 'remat2', False),
+    'checkpoint-jit-elementwise': (jax.checkpoint(jax.jit(jnp.tanh)), 'remat2', False),
+    'closed_call-elementwise': (_closed_call(jnp.tanh), _CLOSED_CALL, False),
+    'checkpoint-jit-custom_jvp-elementwise': (
+        jax.checkpoint(jax.jit(_cj_tanh)), 'remat2', False),
+}
+
+
+class _CallInputProjection(brainstate.nn.Module):
+    """``h`` and ``x`` enter one call; only ``x`` meets the dense weight."""
+
+    def __init__(self):
+        super().__init__()
+        with brainstate.random.seed_context(0):  # one weight for every instance
+            self.W = braintrace.nn.Linear(3, 3)
+
+    def init_state(self, batch_size=None, **kwargs):
+        self.h = brainstate.HiddenState(0.3 * jnp.ones((batch_size, 3)))
+
+    def update(self, x):
+        step = jax.checkpoint(lambda h, i: 0.5 * h + jnp.tanh(_dense33(i)))
+        self.h.value = step(self.h.value, self.W(x))
+        return self.h.value
+
+
+class _SpikingCell(brainstate.nn.Module):
+    """A LIF cell whose spike is a custom_jvp surrogate and whose reset reads it."""
+
+    def __init__(self):
+        super().__init__()
+        with brainstate.random.seed_context(0):  # one weight for every instance
+            self.W = braintrace.nn.Linear(3, 3)
+
+    def init_state(self, batch_size=None, **kwargs):
+        self.v = brainstate.HiddenState(0.2 * jnp.ones((batch_size, 3)))
+
+    def update(self, x):
+        v = self.v.value
+        self.v.value = 0.9 * v * (1. - _spike(v - 0.5)) + self.W(x)
+        return jax.nn.sigmoid(self.v.value)
+
+
+class _CallReadout(brainstate.nn.Module):
+    """A mixing call reads the hidden state, but only the output depends on
+    it (a readout, or a write into a buffer that is not a hidden state)."""
+
+    def __init__(self):
+        super().__init__()
+        with brainstate.random.seed_context(0):
+            self.W = braintrace.nn.Linear(3, 3)
+
+    def init_state(self, batch_size=None, **kwargs):
+        self.h = brainstate.HiddenState(0.3 * jnp.ones((batch_size, 3)))
+        self.buf = brainstate.ShortTermState(jnp.zeros((batch_size, 3)))
+
+    def update(self, x):
+        self.buf.value = _cj_dense33(self.h.value)
+        self.h.value = 0.5 * self.h.value + jnp.tanh(self.W(x))
+        return _cj_dense33(self.h.value)
+
+
+class TestCallLikeRecurrentMixing:
+    """A recurrent weight-mixing primitive inside a call-like equation that
+    the canonicalizer keeps (``custom_jvp_call``, ``custom_vjp_call``,
+    ``checkpoint``, ``closed_call``, a ``jit`` nested inside one of them)
+    couples positions like a top-level one, and so does one in the derivative
+    rule of a ``custom_jvp``/``custom_vjp``. Under diagonal recurrence the
+    walker leaves such a call out of the transition and reports it (#249). A
+    call whose body and derivative keep positions stays in the transition."""
+
+    @staticmethod
+    def _compile(cell_cls, include_recurrent_mixing):
+        cell = cell_cls()
+        brainstate.nn.init_all_states(cell, batch_size=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            with diagnostic_context() as reporter:
+                groups, _ = find_hidden_groups_from_module(
+                    cell, jnp.ones((1, 3)), include_recurrent_mixing=include_recurrent_mixing)
+        (group,) = groups
+        names = {e.primitive.name for e in group.transition_jaxpr.eqns}
+        kinds = {r.kind for r in reporter.records()}
+        return group, names, kinds
+
+    @staticmethod
+    def _cell(call):
+        return type('_Cell', (_CallRecurrence,), {'call': staticmethod(call)})
+
+    @pytest.mark.parametrize('name', sorted(n for n, c in _CALLS.items() if not c[2]))
+    def test_a_call_that_keeps_positions_stays_in_the_diagonal_transition(self, name):
+        call, primitive, _ = _CALLS[name]
+        group, names, kinds = self._compile(self._cell(call), False)
+        assert primitive in names and not kinds
+        assert group.is_diagonal_recurrence
+
+    @pytest.mark.parametrize('name', sorted(n for n, c in _CALLS.items() if c[2]))
+    def test_a_call_not_proven_to_keep_positions_is_left_out_and_reported(self, name):
+        call, primitive, _ = _CALLS[name]
+        group, names, kinds = self._compile(self._cell(call), False)
+        assert primitive not in names
+        assert kinds == {DiagnosticKind.CONTROL_FLOW_RECURRENT_MIXING}
+        assert group.is_diagonal_recurrence
+
+    @pytest.mark.parametrize('name', sorted(_CALLS))
+    def test_coupled_recurrence_traces_through_the_call(self, name):
+        call, primitive, _ = _CALLS[name]
+        group, names, kinds = self._compile(self._cell(call), True)
+        assert primitive in names and DiagnosticKind.CONTROL_FLOW_RECURRENT_MIXING not in kinds
+        assert not group.is_diagonal_recurrence
+
+    def test_a_call_that_mixes_only_the_input_stays(self):
+        _, names, kinds = self._compile(_CallInputProjection, False)
+        assert 'remat2' in names and not kinds
+
+    def test_a_mixing_call_no_new_hidden_value_depends_on_is_not_reported(self):
+        """Leaving such a call out drops nothing from any transition, so the
+        walker does not warn (the per-edge delay deposit of brainspike, #249)."""
+        group, names, kinds = self._compile(_CallReadout, False)
+        assert 'custom_jvp_call' not in names and not kinds
+        assert group.is_diagonal_recurrence
+
+    def test_the_surrogate_spike_and_its_reset_stay_in_the_transition(self):
+        group, names, kinds = self._compile(_SpikingCell, False)
+        assert 'custom_jvp_call' in names and not kinds
+        assert group.is_diagonal_recurrence
+
+    @staticmethod
+    def _inputs():
+        with brainstate.random.seed_context(3):
+            return brainstate.random.uniform(-1., 1., (6, 1, 3))
+
+    @pytest.mark.parametrize('name, inner', [
+        ('custom_jvp-dense', 'dot_general in custom_jvp_call'),
+        ('custom_jvp-rule-gather', 'gather in the derivative rule of custom_jvp_call'),
+        ('checkpoint-roll', 'in remat2'),
+        ('checkpoint-scatter-set-perm', 'scatter in remat2'),
+        ('while-checkpoint-perm', 'gather in remat2 in while'),
+        ('custom_vjp-opaque', 'custom_vjp_call (its derivative rule could not be traced)'),
+    ])
+    def test_the_report_names_the_equation_not_proven(self, name, inner):
+        cell = self._cell(_CALLS[name][0])()
+        brainstate.nn.init_all_states(cell, batch_size=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            with diagnostic_context() as reporter:
+                find_hidden_groups_from_module(cell, jnp.ones((1, 3)))
+        (record,) = [r for r in reporter.records()
+                     if r.kind is DiagnosticKind.CONTROL_FLOW_RECURRENT_MIXING]
+        assert inner in record.context['inner_op'] and inner in record.message
+
+    def test_a_call_whose_body_does_not_take_its_operands_one_to_one_mixes(self):
+        """The body of a call-like equation is read positionally; when its
+        arity differs from the equation's, nothing is proven."""
+        from braintrace._compiler.hidden_group import _call_mixing
+        closed = jax.make_jaxpr(jax.checkpoint(lambda a: jnp.tanh(a)))(jnp.ones((1, 3)))
+        (eqn,) = closed.jaxpr.eqns
+        assert _call_mixing(eqn, [0], (1, 3), {}) is None
+        two = jax.make_jaxpr(lambda a, b: a * b)(jnp.ones((1, 3)), jnp.ones((1, 3))).jaxpr
+        bad = eqn.replace(params={**eqn.params, 'jaxpr': two})
+        assert 'one to one' in _call_mixing(bad, [0], (1, 3), {})
+
+    def test_a_chain_of_custom_jvp_rules_is_traced_once_per_call(self, monkeypatch):
+        """Each rule of a depth-12 chain applies the inner call again, to the
+        tangent: the body and the rule of every call reach the inner call, so
+        without memoising the checks take 2**12 - 1 derivative traces."""
+        from braintrace._compiler import hidden_group as hg
+        traces = []
+        original = hg._derivative_jaxpr
+        monkeypatch.setattr(hg, '_derivative_jaxpr', lambda *a: traces.append(1) or original(*a))
+        f = jnp.tanh
+        for _ in range(12):
+            f = _cjvp_reapplied(f)
+        _, names, kinds = self._compile(self._cell(f), False)
+        assert len(traces) == 12
+        assert 'custom_jvp_call' in names and not kinds
+
+    def test_d_rtrl_is_exact_through_a_scatter_that_keeps_positions(self):
+        """A constant added at one position of the operand, in a checkpoint,
+        stays in the diagonal transition; D-RTRL matches BPTT."""
+        from braintrace._testing.oracle import (
+            assert_param_gradients_close,
+            bptt_param_gradients,
+            online_param_gradients_singlestep_naive,
+        )
+        xs = self._inputs()
+        cell = self._cell(_CALLS['checkpoint-scatter-add-const'][0])
+        g = online_param_gradients_singlestep_naive(cell, xs, algo_factory=braintrace.D_RTRL)
+        g_ref = bptt_param_gradients(cell, xs)
+        assert_param_gradients_close(g, g_ref, atol=1e-6, rtol=1e-5)
+
+    @pytest.mark.parametrize('order', ['keep-first', 'mix-first'])
+    @pytest.mark.parametrize('name', sorted(_SHARED_RULE))
+    def test_calls_that_share_a_rule_are_judged_apart(self, name, order):
+        """The memo of a custom derivative call names the rule with what it is
+        bound to: a ``nondiff_argnums`` argument, a ``partial``'s arguments. One
+        call keeping positions and one not, in either order: only the second
+        is left out, and the report names it."""
+        keep, mix = _SHARED_RULE[name]
+        calls = (keep, mix) if order == 'keep-first' else (mix, keep)
+        cell = type('_Cell', (_TwoCalls,), {'calls': calls})
+        _, names, kinds = self._compile(cell, False)
+        assert kinds == {DiagnosticKind.CONTROL_FLOW_RECURRENT_MIXING}
+        call = 'custom_vjp_call' if name.startswith('custom_vjp') else 'custom_jvp_call'
+        assert call in names  # the call that keeps positions stays
+        cell_keep = type('_Cell', (_TwoCalls,), {'calls': (keep,)})
+        _, names, kinds = self._compile(cell_keep, False)
+        assert call in names and not kinds
+
+    def test_calls_that_differ_only_in_a_constant_are_judged_apart(self):
+        """Two gathers whose bodies print alike and differ only in a constant
+        (the index array: the identity, a permutation). The memo also names a
+        body's constants, so no verdict could be shared between them; the
+        allow-list refuses any gather today, so both are left out."""
+        from braintrace._compiler.hidden_group import _call_mixing
+        ident = lambda h: _gather_by((0, 1, 2), h)
+        perm = lambda h: _gather_by((1, 2, 0), h)
+        eqns = [e for e in jax.make_jaxpr(lambda h: (ident(h), perm(h)))(jnp.ones((1, 3))).jaxpr.eqns
+                if e.primitive.name == 'custom_jvp_call']
+        assert len(eqns) == 2
+        assert str(eqns[0].params['call_jaxpr']) == str(eqns[1].params['call_jaxpr'])
+        memo = {}
+        for eqn in eqns:
+            hidden = eqn.params['num_consts']  # the operand after the constants
+            assert 'gather' in _call_mixing(eqn, [hidden], (1, 3), memo)
+        cell = type('_Cell', (_TwoCalls,), {'calls': (ident, perm)})
+        group, names, kinds = self._compile(cell, False)
+        assert 'custom_jvp_call' not in names
+        assert kinds == {DiagnosticKind.CONTROL_FLOW_RECURRENT_MIXING} and group.is_diagonal_recurrence
+
+    def test_a_barrier_maps_each_slot_to_itself(self):
+        """Through an ``optimization_barrier`` the hidden value reaches only its
+        own slot: a roll of the input in the other slot does not mix."""
+        step = jax.checkpoint(lambda h, i: (lambda a, b: 0.5 * a + jnp.roll(b, 1, axis=-1))(
+            *jax.lax.optimization_barrier((h, i))))
+
+        class Cell(_CallInputProjection):
+            def update(self, x):
+                self.h.value = step(self.h.value, self.W(x))
+                return self.h.value
+
+        _, names, kinds = self._compile(Cell, False)
+        assert 'remat2' in names and not kinds
+
+    def test_an_unused_barrier_slot_does_not_mix(self):
+        """A roll that only fills a barrier slot nothing reads has no
+        derivative to couple: the call stays, and D-RTRL matches BPTT."""
+        from braintrace._testing.oracle import (
+            assert_param_gradients_close,
+            bptt_param_gradients,
+            online_param_gradients_singlestep_naive,
+        )
+        cell = self._cell(jax.checkpoint(lambda h: jax.lax.optimization_barrier((_roll(h), h))[1]))
+        _, names, kinds = self._compile(cell, False)
+        assert 'remat2' in names and not kinds
+        xs = self._inputs()
+        g = online_param_gradients_singlestep_naive(cell, xs, algo_factory=braintrace.D_RTRL)
+        assert_param_gradients_close(g, bptt_param_gradients(cell, xs), atol=1e-6, rtol=1e-5)
+
+    def test_d_rtrl_is_exact_through_a_position_keeping_call(self):
+        """The surrogate spike's reset stays in the diagonal transition, so
+        D-RTRL, exact on a position-diagonal cell, matches BPTT."""
+        from braintrace._testing.oracle import (
+            assert_param_gradients_close,
+            bptt_param_gradients,
+            online_param_gradients_singlestep_naive,
+        )
+        xs = self._inputs()
+        g = online_param_gradients_singlestep_naive(_SpikingCell, xs, algo_factory=braintrace.D_RTRL)
+        g_ref = bptt_param_gradients(_SpikingCell, xs)
+        assert max(float(jnp.abs(v).max()) for v in jax.tree.leaves(g_ref)) > 1e-3
+        assert_param_gradients_close(g, g_ref, atol=1e-6, rtol=1e-5)
+
+    # not 'checkpoint-jit-dense': inline_jit_calls breaks that remat (#251)
+    @pytest.mark.parametrize('name', ['custom_jvp-dense', 'custom_vjp-dense', 'checkpoint-dense'])
+    def test_d_rtrl_through_a_mixing_call_equals_the_top_level_matmul(self, name):
+        """A recurrent matmul inside a call is a boundary of the diagonal
+        transition, as the same matmul at the top level is: D-RTRL computes
+        the same gradient for both (on main it rolled the column sums of the
+        coupled Jacobian instead)."""
+        from braintrace._testing.oracle import (
+            assert_gradients_differ,
+            assert_param_gradients_close,
+            bptt_param_gradients,
+            online_param_gradients_singlestep_naive,
+        )
+        xs = self._inputs()
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            g = online_param_gradients_singlestep_naive(
+                self._cell(_CALLS[name][0]), xs, algo_factory=braintrace.D_RTRL)
+        g_top = online_param_gradients_singlestep_naive(
+            self._cell(_dense33), xs, algo_factory=braintrace.D_RTRL)
+        assert_param_gradients_close(g, g_top, atol=1e-6, rtol=1e-5)
+        # the recurrent matmul is live: diagonal D-RTRL drops a real term
+        assert_gradients_differ(g_top, bptt_param_gradients(self._cell(_dense33), xs))

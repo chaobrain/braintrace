@@ -76,9 +76,18 @@ from braintrace._typing import (
 )
 from .base import JaxprEvaluation, find_matched_vars
 from .canonicalize import ControlFlowPolicy, DEFAULT_CONTROL_FLOW_POLICY
+from .jaxpr_graph import _RECURRENT_WEIGHT_MIXING_PRIMITIVES
 from .diagnostics import DiagnosticKind, DiagnosticLevel, emit
 from .module_info import extract_module_info, ModuleInfo
-from .position_graph import DEFAULT_MAX_JACOBIAN_ELEMENTS, build_snap_pattern
+from .position_graph import (
+    _POSITION_PRESERVING_PRIMITIVES,
+    _call_body,
+    _is_position_preserving,
+    _leading,
+    CALL_PRIMITIVES,
+    DEFAULT_MAX_JACOBIAN_ELEMENTS,
+    build_snap_pattern,
+)
 
 __all__ = [
     'HiddenGroup',
@@ -93,25 +102,6 @@ __all__ = [
 if TYPE_CHECKING:
     from .scan_descent import GroupDescent  # noqa: F401
     from .position_graph import SnapPattern  # noqa: F401
-
-# Recurrent-weight mixing primitives -- dense / convolutional weights -- whose
-# consumption of a hidden state is a genuine *cross-position* coupling, i.e. that
-# can make ``h_i^t`` depend on ``h_j^{t-1}`` for ``i != j`` through a learned or
-# fixed recurrent weight. The default ("without recurrence") grouping mode
-# excludes these (when they read the hidden state) from the hidden-to-hidden
-# transition so it stays position-diagonal.
-#
-# This set is deliberately narrow: it does NOT list within-position
-# reductions/gathers (e.g. the ``gather`` that splits a stacked
-# ``HiddenGroupState`` such as an ALIF ``('neu', 'st')`` into its ``V``/``a``
-# components over the ``num_state`` axis). Those operate *within* a position and
-# must stay in the transition -- excluding them would drop a real, diagonal
-# ``D^t`` term and corrupt the grouped-state transition. The ETP mixing
-# primitives (``etp_mv``/``etp_mm``/``etp_conv``) are handled separately by the
-# ETP-boundary skip in ``_eval_eqn``.
-_RECURRENT_WEIGHT_MIXING_PRIMITIVES = frozenset({
-    'dot_general', 'conv_general_dilated',
-})
 
 
 class HiddenGroup(NamedTuple):
@@ -232,6 +222,28 @@ class HiddenGroup(NamedTuple):
     ``transition_jaxpr_constvars`` are body-scoped while ``hidden_invars``/
     ``hidden_outvars`` are the outer scan carry vars. ``None`` for ordinary
     groups."""
+
+    def carried_vars(self) -> FrozenSet[Var]:
+        """The values the transition computes (issue #239).
+
+        The outvars of the equations of ``transition_jaxpr``. A value outside
+        this set is bound from the forward pass (a constvar), so the
+        transition holds it fixed and the group's Jacobian has no term
+        through it. The hidden perturbation cuts an in-step read of a new
+        hidden value only when every equation on the read computes a value in
+        this set *and* is proven to keep positions
+        (:func:`~braintrace._compiler.position_graph.eqn_preserves_positions`):
+        a position-coupling equation the transition holds (traced in under
+        ``include_recurrent_mixing=True``, or one the walker's rule does not
+        name, such as a ``roll``) is carried by the per-position traces only
+        in part.
+
+        Returns
+        -------
+        frozenset of Var
+            The values the transition computes.
+        """
+        return frozenset(ov for eq in self.transition_jaxpr.eqns for ov in eq.outvars)
 
     @property
     def varshape(self) -> Tuple[int, ...]:
@@ -585,7 +597,11 @@ def jacrev_last_dim(
     num_state = new_hid_vals.shape[-1]
     varshape = new_hid_vals.shape[:-1]
     assert num_state == hid_vals.shape[-1], 'Error: the number of input/output states should be the same.'
-    g_primals = u.math.broadcast_to(u.math.eye(num_state), (*varshape, num_state, num_state))
+    # The cotangent basis takes the output's dtype, not the default float
+    # dtype: under ``jax_enable_x64`` a float32 state would otherwise get
+    # float64 cotangents, which ``vjp`` rejects (#202).
+    eye = u.math.eye(num_state, dtype=new_hid_vals.dtype)
+    g_primals = u.math.broadcast_to(eye, (*varshape, num_state, num_state))
     jac = jax.vmap(f_vjp, in_axes=-2, out_axes=-2)(g_primals)
     return jac[0]
 
@@ -623,7 +639,9 @@ def jacfwd_last_dim(
     """
     num_state = hid_vals.shape[-1]
     varshape = hid_vals.shape[:-1]
-    basis = u.math.broadcast_to(u.math.eye(num_state), (*varshape, num_state, num_state))
+    # Tangents must match the primal dtype (see ``jacrev_last_dim``, #202).
+    eye = u.math.eye(num_state, dtype=hid_vals.dtype)
+    basis = u.math.broadcast_to(eye, (*varshape, num_state, num_state))
 
     def _push(tangent: jax.Array) -> jax.Array:
         out, tang = jax.jvp(fn, (hid_vals,), (tangent,))
@@ -908,11 +926,20 @@ def _transition_contains_while(jaxpr: Jaxpr) -> bool:
     Used by :meth:`HiddenGroup.diagonal_jacobian` to switch Jacobian
     extraction to forward mode: ``while`` has no reverse-mode rule.
     """
-    for eqn in jaxpr.eqns:
+    return _eqns_contain_while(jaxpr.eqns)
+
+
+def _eqns_contain_while(eqns: Iterable[JaxprEqn]) -> bool:
+    """Whether *eqns* (descending sub-jaxprs) contain a ``while`` equation.
+
+    Takes equations rather than a ``Jaxpr``, so a caller that inspects one
+    equation need not wrap it in a ``Jaxpr`` without debug info (#197).
+    """
+    for eqn in eqns:
         if is_while_primitive(eqn):
             return True
         for sub in _param_subjaxprs(eqn):
-            if _transition_contains_while(sub):
+            if _eqns_contain_while(sub.eqns):
                 return True
     return False
 
@@ -973,28 +1000,61 @@ def _map_positions_to_subjaxpr_seeds(
     return results
 
 
-def _jaxpr_mixes_from(
+def _inexact(var: Any) -> bool:
+    """Whether *var* is floating, so that a derivative can flow through it."""
+    return jnp.issubdtype(getattr(getattr(var, 'aval', None), 'dtype', jnp.int32), jnp.inexact)
+
+
+#: Primitives whose ``i``-th output is their ``i``-th operand, in value and in
+#: derivative: a position on the path goes to the same position of the same slot.
+_IDENTITY_MAPPED_PRIMITIVES = frozenset({'optimization_barrier'})
+
+#: Scatters whose output at ``p`` depends on their *operand* at ``p`` only (and on
+#: the updates): with only the operand on the path they keep positions.
+_OPERAND_SCATTERS = frozenset({'scatter', 'scatter-add', 'scatter_add'})
+
+
+def _jaxpr_mixing(
     jaxpr: Jaxpr,
     seeds: Sequence[Var],
     carry_feedback: Dict[Var, Var],
-) -> bool:
-    """Whether a recurrent weight-mixing primitive in *jaxpr* consumes a
-    value forward-reachable from *seeds*.
+    varshape: Tuple[int, ...],
+    memo: Dict[Any, Any],
+) -> Optional[str]:
+    """The first equation of *jaxpr* on the path from *seeds* that is not proven
+    to keep positions, or ``None`` (#249).
 
-    Runs a forward reachability sweep from the seed variables, returning
-    ``True`` as soon as a ``_RECURRENT_WEIGHT_MIXING_PRIMITIVES`` equation
-    consumes a reachable value; nested control flow is descended with the
-    same position mapping. Call-like equations (``jit``/``pjit``, ``remat``,
-    ``custom_jvp_call``/``custom_vjp_call``) are descended positionally, so a
-    ``jax.jit``-wrapped helper inside a loop body cannot hide mixing; any
-    other equation carrying a body jaxpr whose arity does not match is
-    conservatively reported as mixing (degrading to the zero-recurrence
-    fallback plus a warning, never to a silently wrong Jacobian). The sweep
-    is repeated until the carry feedback (loop outvar fed back as
-    next-iteration invar) adds no new seeds, so mixing that only appears
-    after the first loop iteration is still found.
+    The rule of a body the hidden-group walker cannot trace into the
+    transition equation by equation: a loop body (``scan``/``while``/``cond``),
+    the body of a call-like equation and the derivative rule of a custom
+    derivative call. An allow-list, as the in-step read cuts' (#239): an
+    equation on the path keeps positions only when
+    :func:`_eqn_mixing` proves it, which descends nested loops and calls. The
+    path runs through floating values only: an integer or boolean value has no
+    derivative, so an index computation or a threshold test does not couple
+    the derivative across positions, however it is computed; nor does an
+    equation whose outputs reach the body's outputs only through such values
+    (the ``sum(h) > 0`` predicate of a ``cond``). The sweep is
+    repeated until the carry feedback (loop outvar fed back as next-iteration
+    invar) adds no new seeds, so an equation reached only after the first loop
+    iteration is still checked.
+
+    Returns
+    -------
+    str or None
+        The name of the offending primitive, qualified by the bodies it sits
+        in; ``None`` when every equation on the path keeps positions.
     """
-    seed_set = set(seeds)
+    # the values a derivative flows from to the body's outputs: floating, and
+    # read by an equation with such an output (a backward sweep)
+    live = {v for v in jaxpr.outvars if isinstance(v, Var) and _inexact(v)}
+    for eqn in reversed(jaxpr.eqns):
+        if eqn.primitive.name in _IDENTITY_MAPPED_PRIMITIVES:  # slot by slot
+            live.update(v for v, o in zip(eqn.invars, eqn.outvars)
+                        if isinstance(v, Var) and _inexact(v) and o in live)
+        elif any(isinstance(v, Var) and v in live for v in eqn.outvars):
+            live.update(v for v in eqn.invars if isinstance(v, Var) and _inexact(v))
+    seed_set = {v for v in seeds if isinstance(v, Var) and _inexact(v)}
     while True:
         reachable = set(seed_set)
         for eqn in jaxpr.eqns:
@@ -1002,29 +1062,259 @@ def _jaxpr_mixes_from(
                 j for j, v in enumerate(eqn.invars)
                 if isinstance(v, Var) and v in reachable
             ]
-            if not hit:
+            if eqn.primitive.name in _IDENTITY_MAPPED_PRIMITIVES:
+                hit = [j for j in hit if eqn.outvars[j] in live]
+            if not hit or not any(isinstance(v, Var) and v in live for v in eqn.outvars):
                 continue
-            if eqn.primitive.name in _RECURRENT_WEIGHT_MIXING_PRIMITIVES:
-                return True
-            if is_scan_primitive(eqn) or is_while_primitive(eqn) or is_cond_primitive(eqn):
-                for sub, sub_seeds, sub_fb in _map_positions_to_subjaxpr_seeds(eqn, hit):
-                    if _jaxpr_mixes_from(sub, sub_seeds, sub_fb):
-                        return True
+            why = _eqn_mixing(eqn, hit, varshape, memo)
+            if why is not None:
+                return why
+            if eqn.primitive.name in _IDENTITY_MAPPED_PRIMITIVES:
+                outs = [eqn.outvars[j] for j in hit]
             else:
-                for sub in _param_subjaxprs(eqn):
-                    if len(sub.invars) != len(eqn.invars):
-                        return True  # unknown invar mapping: assume mixing
-                    sub_seeds = [sub.invars[j] for j in hit]
-                    if _jaxpr_mixes_from(sub, sub_seeds, {}):
-                        return True
-            reachable.update(v for v in eqn.outvars if isinstance(v, Var))
+                outs = eqn.outvars
+            reachable.update(v for v in outs if isinstance(v, Var) and _inexact(v))
         new_seeds = set(seed_set)
         for outvar, invar in carry_feedback.items():
             if outvar in reachable:
                 new_seeds.add(invar)
         if new_seeds == seed_set:
-            return False
+            return None
         seed_set = new_seeds
+
+
+def _eqn_mixing(
+    eqn: JaxprEqn,
+    hit: Sequence[int],
+    varshape: Tuple[int, ...],
+    memo: Dict[Any, Any],
+) -> Optional[str]:
+    """Why *eqn*, with its operands at *hit* on the path, is not proven to keep
+    positions, or ``None`` when it is (see :func:`_jaxpr_mixing`).
+
+    Proven: an allow-listed elementwise equation on the full position shape
+    (:func:`~braintrace._compiler.position_graph._is_position_preserving`, the
+    rule the in-step read cuts use); an identity-mapped equation
+    (``optimization_barrier``); a scatter with only its operand on the path,
+    which writes or adds the updates at fixed places but moves no position of
+    the operand; a loop whose bodies keep positions on the path; a call-like
+    equation whose body, and whose derivative rule for a custom derivative
+    call, keep positions (:func:`_call_mixing`). Anything else is not, a
+    recurrent ``dot_general``/``conv`` among them.
+    """
+    name = eqn.primitive.name
+    if name in _IDENTITY_MAPPED_PRIMITIVES:
+        return None
+    if is_scan_primitive(eqn) or is_while_primitive(eqn) or is_cond_primitive(eqn):
+        for sub, sub_seeds, sub_fb in _map_positions_to_subjaxpr_seeds(eqn, hit):
+            why = _jaxpr_mixing(sub, sub_seeds, sub_fb, varshape, memo)
+            if why is not None:
+                return f'{why} in {name}'
+        return None
+    if name in CALL_PRIMITIVES:
+        return _call_mixing(eqn, hit, varshape, memo)
+    if (
+        name in _OPERAND_SCATTERS and list(hit) == [0]
+        and _leading(eqn.invars[0], varshape)
+        and _shape_of(eqn.outvars[0]) == _shape_of(eqn.invars[0])
+    ):
+        return None
+    if _is_position_preserving(eqn, varshape):
+        return None
+    return name
+
+
+def _rule_identity(fun: Any, keep: List[Any], limit: int = 10) -> Optional[Tuple[Any, ...]]:
+    """What names the rule under a JAX wrapper of a custom derivative rule.
+
+    A breadth-first search through ``WrappedFun.f``, ``functools.partial`` and
+    closure cells down to the first plain function defined outside JAX: the
+    user's rule. Its identity names the rule up to what the call binds it
+    with, so the arguments bound on the way are part of it: the static
+    (``nondiff_argnums``) arguments JAX prepends with ``_prepend_static_args``
+    and the arguments of a ``functools.partial``. A value is named by itself
+    when it is a string, number, ``None`` or a tuple of them, and by its
+    ``id`` otherwise (the objects are appended to *keep*, which the memo
+    holds, so the ids stay valid). ``None`` when no rule is found: the call
+    is then not memoised.
+    """
+    import functools
+    import types
+
+    def name(val: Any) -> Any:
+        val = getattr(val, 'val', val) if type(val).__name__ == 'Unhashable' else val
+        if val is None or isinstance(val, (str, int, float, bool)):
+            return val
+        if isinstance(val, (tuple, list)):
+            return tuple(name(v) for v in val)
+        keep.append(val)
+        return ('id', id(val))
+
+    bound: List[Any] = []
+    queue = [(fun, 0)]
+    seen: Set[int] = set()
+    while queue:
+        obj, depth = queue.pop(0)
+        if id(obj) in seen or depth > limit:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, types.FunctionType) and not (obj.__module__ or '').startswith('jax'):
+            keep.append(obj)
+            return (id(obj), tuple(bound))
+        if isinstance(obj, functools.partial):
+            bound.append(('partial', name(obj.args), name(tuple(sorted(obj.keywords.items())))))
+            queue.append((obj.func, depth + 1))
+            continue
+        for gen, args in getattr(obj, 'transforms', ()) or ():
+            if getattr(gen, '__name__', '') == '_prepend_static_args':
+                bound.append(('static', name(args)))
+        for cell in (getattr(obj, '__closure__', None) or ()):
+            try:
+                queue.append((cell.cell_contents, depth + 1))
+            except ValueError:  # an empty cell
+                pass
+        for attr in ('f', 'fun', '__wrapped__'):
+            val = getattr(obj, attr, None)
+            if val is not None:
+                queue.append((val, depth + 1))
+    return None
+
+
+#: Call-like primitives whose derivative is a rule of their own, not their
+#: body's: the hidden-to-hidden Jacobian of a transition that holds one is
+#: taken through the rule.
+_CUSTOM_DERIVATIVE_CALLS = frozenset({'custom_jvp_call', 'custom_vjp_call'})
+
+#: The params of a custom derivative call that hold its rule.
+_RULE_PARAMS = {
+    'custom_jvp_call': ('jvp_jaxpr_fun', 'jvp_jaxpr_thunk'),
+    'custom_vjp_call': ('fwd_jaxpr_thunk', 'bwd'),
+}
+
+
+def _derivative_jaxpr(
+    eqn: JaxprEqn,
+    positions: Sequence[int],
+    body: Jaxpr,
+) -> Optional[Tuple[Jaxpr, List[Var]]]:
+    """The derivative a transition takes through a custom-derivative call.
+
+    Traces the JVP (``custom_jvp_call``) or the VJP (``custom_vjp_call``) of
+    *eqn* with respect to its operands at *positions* (floating, so they have
+    a derivative), as JAX differentiates the call when it evaluates the
+    transition: through the JVP rule of a ``custom_jvp``, the backward
+    function of a ``custom_vjp``. *body* is the call's primal body; it lends
+    its debug info to the one-equation jaxpr that is differentiated.
+
+    Returns
+    -------
+    tuple of (Jaxpr, list of Var) or None
+        The traced jaxpr and its tangent (JVP) or cotangent (VJP) inputs, in
+        which the derivative is linear. ``None`` when the derivative cannot be
+        traced.
+    """
+    operands = list(dict.fromkeys(v for v in eqn.invars if isinstance(v, Var)))
+    diff = list(dict.fromkeys(operands.index(cast(Var, eqn.invars[j])) for j in positions))
+    single = Jaxpr(
+        [], operands, list(eqn.outvars), [eqn],
+        debug_info=body.debug_info._replace(arg_names=None, result_paths=None),
+    )
+
+    def at(args: Sequence[Any], diff_vals: Sequence[Any]) -> List[Any]:
+        full = list(args)
+        for i, val in zip(diff, diff_vals):
+            full[i] = val
+        return jax.core.eval_jaxpr(single, [], *full)
+
+    if eqn.primitive.name == 'custom_jvp_call':
+        def derivative(args: Sequence[Any], seeds: Sequence[Any]) -> Any:
+            return jax.jvp(lambda *d: at(args, d), [args[i] for i in diff], seeds)[1]
+
+        seeds = [operands[i] for i in diff]
+    else:
+        def derivative(args: Sequence[Any], seeds: Sequence[Any]) -> Any:
+            _, pullback = jax.vjp(lambda *d: at(args, d), *[args[i] for i in diff])
+            return pullback(seeds)
+
+        seeds = [v for v in eqn.outvars if _inexact(v)]
+    avals = [jax.ShapeDtypeStruct(cast(jax.core.ShapedArray, v.aval).shape,
+                                cast(jax.core.ShapedArray, v.aval).dtype) for v in operands]
+    seed_avals = [jax.ShapeDtypeStruct(cast(jax.core.ShapedArray, v.aval).shape,
+                                     cast(jax.core.ShapedArray, v.aval).dtype) for v in seeds]
+    try:
+        traced = jax.make_jaxpr(derivative)(avals, seed_avals).jaxpr
+    except Exception:  # noqa: BLE001 -- an untraceable derivative is not seen
+        return None
+    return traced, list(traced.invars[len(avals):])
+
+
+def _call_mixing(
+    eqn: JaxprEqn,
+    positions: Sequence[int],
+    varshape: Tuple[int, ...],
+    memo: Dict[Any, Any],
+) -> Optional[str]:
+    """Why a call-like equation (:data:`CALL_PRIMITIVES`) with its operands at
+    *positions* on the path is not proven to keep positions, or ``None`` (#249).
+
+    Its body is held to :func:`_jaxpr_mixing`; so is the derivative a
+    ``custom_jvp_call``/``custom_vjp_call`` is differentiated with
+    (:func:`_derivative_jaxpr`), since a rule may couple the positions where
+    the primal does not. What cannot be seen into fails closed: a body that
+    does not take the equation's operands one to one, or a derivative that
+    cannot be traced.
+
+    The verdict of a custom derivative call is memoised in *memo* on its rule
+    and what the rule is bound to (:func:`_rule_identity`), its body and its
+    operands, so a chain of calls whose rules apply the inner call again
+    is traced once per call, not once per path through the chain.
+    """
+    name = eqn.primitive.name
+    key = None
+    keep: List[Any] = []
+    if name in _CUSTOM_DERIVATIVE_CALLS:
+        rules = tuple(_rule_identity(eqn.params.get(k), keep) for k in _RULE_PARAMS[name] if k in eqn.params)
+        body = eqn.params.get('call_jaxpr')
+        if rules and all(r is not None for r in rules) and body is not None:
+            # the rule with what it is bound to, the body with its constants
+            # (named by identity: the text of a body omits their values), and
+            # the operands
+            consts = tuple(getattr(body, 'consts', ()) or ())
+            keep.extend(consts)
+            key = (name, rules, str(body), tuple(id(c) for c in consts), tuple(positions), varshape,
+                   tuple((cast(jax.core.ShapedArray, v.aval).shape,
+                          str(cast(jax.core.ShapedArray, v.aval).dtype)) for v in eqn.invars))
+            if key in memo:
+                return memo[key][0]
+    why = _call_mixing_unmemoised(eqn, positions, varshape, memo)
+    if key is not None:
+        memo[key] = (why, keep)  # holding the named objects keeps their ids valid
+    return why
+
+
+def _call_mixing_unmemoised(
+    eqn: JaxprEqn,
+    positions: Sequence[int],
+    varshape: Tuple[int, ...],
+    memo: Dict[Any, Any],
+) -> Optional[str]:
+    name = eqn.primitive.name
+    body = _call_body(eqn)
+    if body is None:
+        return f'{name} (its body does not take its operands one to one)'
+    why = _jaxpr_mixing(body, [body.invars[j] for j in positions], {}, varshape, memo)
+    if why is not None:
+        return f'{why} in {name}'
+    if name not in _CUSTOM_DERIVATIVE_CALLS:
+        return None
+    floating = [j for j in positions if _inexact(eqn.invars[j])]
+    if not floating:
+        return None  # an integer operand has no derivative
+    derivative = _derivative_jaxpr(eqn, floating, body)
+    if derivative is None:
+        return f'{name} (its derivative rule could not be traced)'
+    why = _jaxpr_mixing(*derivative, {}, varshape, memo)
+    return None if why is None else f'{why} in the derivative rule of {name}'
 
 
 class HiddenToHiddenGroupTracer(NamedTuple):
@@ -1182,6 +1472,26 @@ def _same_recurrence_layer(path1: Path, path2: Path) -> bool:
     return True
 
 
+def _group_split_reason(
+    path1: Path,
+    path2: Path,
+    path_to_state: Dict[Path, brainstate.HiddenState],
+) -> Optional[str]:
+    """Why two hidden states cannot share one hidden group, or ``None``.
+
+    The two filters of :func:`_simplify_hid2hid_tracer`: a group holds states
+    of one ``varshape`` and of one recurrence layer
+    (:func:`_same_recurrence_layer`).
+    """
+    shape1 = path_to_state[path1].varshape
+    shape2 = path_to_state[path2].varshape
+    if shape1 != shape2:
+        return f'varshape {shape2} != {shape1}'
+    if not _same_recurrence_layer(path1, path2):
+        return 'a different recurrence layer'
+    return None
+
+
 def _simplify_hid2hid_tracer(
     tracer: HiddenToHiddenGroupTracer,
     hidden_invar_to_path: Dict[HiddenInVar, Path],
@@ -1224,14 +1534,35 @@ def _simplify_hid2hid_tracer(
     #      path at a numeric index (e.g., layers.0 vs layers.1) are in
     #      different sequential layers and are excluded.
     invar_path = hidden_invar_to_path[tracer.hidden_invar]
-    invar_state = path_to_state[invar_path]
     # Ordered dict-as-set: preserves the tracer's encounter order so the
     # resulting transition outvars/constvars are deterministic.
-    compatible_outvars = dict.fromkeys(
-        hv for hv in tracer.connected_hidden_outvars
-        if (path_to_state[hidden_outvar_to_path[hv]].varshape == invar_state.varshape
-            and _same_recurrence_layer(invar_path, hidden_outvar_to_path[hv]))
-    )
+    compatible_outvars: Dict[HiddenOutVar, None] = {}
+    dropped: Dict[Path, str] = {}
+    for hv in tracer.connected_hidden_outvars:
+        out_path = hidden_outvar_to_path[hv]
+        why = _group_split_reason(invar_path, out_path, path_to_state)
+        if why is None:
+            compatible_outvars[hv] = None
+        else:
+            dropped[out_path] = why
+    if dropped:
+        # The new value of every dropped state depends on this hidden state,
+        # but the two cannot share a group, so the transition keeps no term
+        # for that dependence: online gradients through it deviate from BPTT.
+        # Only a coupling through a *derived* value gets here; an equation
+        # reading two such states directly raises in ``_eval_eqn`` instead.
+        emit(
+            kind=DiagnosticKind.HIDDEN_COUPLING_DROPPED,
+            level=DiagnosticLevel.WARNING,
+            message=(
+                f'Hidden state {invar_path} feeds the update of '
+                + ', '.join(f'{p} ({why})' for p, why in dropped.items())
+                + ', which cannot share its hidden group. The hidden-to-hidden '
+                  'Jacobian term between them is dropped, so online '
+                  'gradients through this coupling deviate from BPTT.'
+            ),
+            context={'hidden_path': invar_path, 'dropped': dict(dropped)},
+        )
     if not compatible_outvars:
         return None
 
@@ -1291,6 +1622,27 @@ def _simplify_hid2hid_tracer(
         transition_jaxpr=jaxpr_opt,
         other_invars=constvars,
     )
+
+
+def _shape_of(var: Any) -> Tuple[int, ...]:
+    """The shape of a jaxpr variable's abstract value (``()`` if it has none)."""
+    return tuple(getattr(getattr(var, 'aval', None), 'shape', ()))
+
+
+class _PositionLayout(NamedTuple):
+    """Where a hidden-derived value keeps the positions of its hidden state (#213).
+
+    Attributes
+    ----------
+    varshape : tuple of int or None
+        The positions' varshape when they are exactly the value's leading
+        axes, else ``None``.
+    carriers : frozenset of int
+        Axes that certainly carry the index of a position axis longer than
+        one: a sum over one of them couples positions.
+    """
+    varshape: Optional[Tuple[int, ...]]
+    carriers: FrozenSet[int]
 
 
 class JaxprEvalForHiddenGroup(JaxprEvaluation):
@@ -1382,6 +1734,17 @@ class JaxprEvalForHiddenGroup(JaxprEvaluation):
         # the data structures for the tracing hidden-hidden relationships
         self.active_tracers: Dict[Var, HiddenToHiddenGroupTracer] = dict()
 
+        # where hidden-derived values keep their positions (``_position_layout``)
+        self.position_layout: Dict[Var, _PositionLayout] = dict()
+
+        # the values some new hidden value depends on (``_feeds_hidden_outvars``)
+        self.feeds_hidden_outvars: Set[Var] = set()
+
+        # verdicts of the call-like equations already checked (``_call_mixing``),
+        # and why the last loop or call was found to mix (for its report)
+        self.mixing_memo: Dict[Any, Any] = dict()
+        self.mixing_reason: Optional[str] = None
+
         super().__init__(
             weight_invars=weight_invars,
             hidden_invars=hidden_invars,
@@ -1401,6 +1764,9 @@ class JaxprEvalForHiddenGroup(JaxprEvaluation):
 
         # the data structures for the tracing hidden-hidden relationships
         self.active_tracers = dict()
+        self.position_layout = dict()
+        self.feeds_hidden_outvars = self._feeds_hidden_outvars()
+        self.mixing_memo = dict()
 
         # evaluating the jaxpr
         self._eval_jaxpr(self.jaxpr)
@@ -1421,74 +1787,128 @@ class JaxprEvalForHiddenGroup(JaxprEvaluation):
             return
         super()._eval_scan(eqn)
 
+    def _diagonal_boundary(self, eqn: JaxprEqn) -> Optional[str]:
+        """Why the position-diagonal transition leaves ``eqn`` out, or ``None``.
+
+        The one inclusion rule of the hidden-to-hidden transition under
+        diagonal recurrence (``include_recurrent_mixing=False``), applied by
+        :meth:`_eval_eqn`. The reasons:
+
+        ``'stop_gradient'``
+            No derivative flows through it, in either mode.
+        ``'etp_mixing'``
+            A recurrent ETP *mixing* primitive (``etp_mv``/``etp_mm``/
+            ``etp_conv``: ``is_etp_primitive`` but not
+            ``is_etp_enable_gradient_primitive``). Its output is supplied
+            separately (carried by the weight eligibility trace), so it is not
+            traced into the transition; skipping it keeps the transition
+            element-wise, which restores the bounded D-RTRL recurrence (the
+            0.1.2 behaviour). Identity-like, gradient-enabled ETP ops (e.g.
+            ``etp_elemwise``) are kept.
+        ``'recurrent_mixing'``
+            A *non-ETP* recurrent-weight mixing primitive that reads a
+            hidden-derived value (a plain ``dot_general``/
+            ``conv_general_dilated`` recurrent weight, as in a reservoir)
+            couples the leading ``varshape`` positions just like the ETP
+            matmul does. Treating it as a boundary keeps the transition
+            position-diagonal, which is what makes
+            ``is_diagonal_recurrence = not include_recurrent_mixing`` correct
+            rather than a footgun (a cross-position-coupled transition driven
+            by the cheap column-sum Jacobian is exactly what overflows the
+            eligibility trace). Only ops that *read the hidden state* count: a
+            feed-forward input projection (``x @ W_in``) does not couple the
+            recurrence and is kept. The set is deliberately narrow
+            (matmul/conv only): within-position reductions/gathers over the
+            ``num_state`` axis -- e.g. the ``gather`` that splits a stacked
+            ``HiddenGroupState`` (ALIF ``V``/``a``) -- are not cross-position
+            coupling and stay in the transition (``jacrev_last_dim`` handles
+            the resulting per-position block). The same holds for a
+            ``dot_general`` that provably contracts only such axes (``I @ c``
+            over the state axis of an ``(n, K)`` group state, #213).
+        ``'assumed_mixing'``
+            A ``dot_general`` on a hidden-derived value whose layout cannot be
+            proven (#213); it may couple positions, so it is a boundary too
+            (and reported by :meth:`_eval_eqn`).
+        ``'control_flow_mixing'``
+            An opaque control-flow equation (while, or a scan/cond the
+            canonicalizer left opaque), or a call-like equation the
+            canonicalizer keeps (``custom_jvp_call``, ``custom_vjp_call``,
+            ``checkpoint``, ``closed_call``, a nested ``jit``), whose body --
+            or, for a custom derivative call, whose derivative rule -- is not
+            proven to keep positions on the path from its hidden-derived
+            operands (#249, :func:`_jaxpr_mixing`, an allow-list): a recurrent
+            matmul, a roll, a permutation, a reduction in the body. Bodies
+            that only mix loop constants (an input projection ``x @ W_in``)
+            are kept; a body that cannot be seen into counts as mixing.
+            Checked only under diagonal recurrence. Top-level equations keep
+            the narrower rule above.
+        """
+        if eqn.primitive.name == 'stop_gradient':
+            return 'stop_gradient'
+        if is_etp_primitive(eqn.primitive) and not is_etp_enable_gradient_primitive(eqn.primitive):
+            return 'etp_mixing'
+        if eqn.primitive.name in _RECURRENT_WEIGHT_MIXING_PRIMITIVES:
+            hidden_positions = self._hidden_derived_invar_positions(eqn)
+            if hidden_positions:
+                couples = (
+                    self._dot_couples_positions(eqn, hidden_positions)
+                    if eqn.primitive.name == 'dot_general' else True
+                )
+                if couples is None:
+                    return 'assumed_mixing'
+                if couples:
+                    return 'recurrent_mixing'
+        if not self.include_recurrent_mixing and (
+            is_scan_primitive(eqn) or is_while_primitive(eqn) or is_cond_primitive(eqn)
+            or eqn.primitive.name in CALL_PRIMITIVES
+        ):
+            # (under coupled recurrence every loop and call is traced in: not checked)
+            self.mixing_reason = self._body_mixing_reason(eqn)
+            if self.mixing_reason is not None:
+                return 'control_flow_mixing'
+        return None
+
     def _eval_eqn(self, eqn: JaxprEqn) -> None:
         """
         Evaluating the normal jaxpr equation.
         """
-        if eqn.primitive.name == 'stop_gradient':
+        why = self._diagonal_boundary(eqn)
+        if why == 'stop_gradient':
             return
 
-        # Treat a recurrent ETP *mixing* primitive (e.g. ``etp_mv``/``etp_mm``/
-        # ``etp_conv`` -- ``is_etp_primitive`` but not ``is_etp_enable_gradient_primitive``)
-        # as a boundary: its output is supplied separately (carried by the weight
-        # eligibility trace), so it must not be traced into the hidden-to-hidden
-        # transition. Skipping it here keeps the transition element-wise, which
-        # restores the bounded D-RTRL recurrence (the 0.1.2 behaviour). Identity-
-        # like, gradient-enabled ETP ops (e.g. ``etp_elemwise``) are *not* skipped.
-        # ``include_recurrent_mixing=True`` opts back into tracing through them.
-        if (
-            not self.include_recurrent_mixing
-            and is_etp_primitive(eqn.primitive)
-            and not is_etp_enable_gradient_primitive(eqn.primitive)
-        ):
-            return
+        # The mixing boundaries of the default ("without recurrence") mode;
+        # ``include_recurrent_mixing=True`` traces through them.
+        if not self.include_recurrent_mixing:
+            if why == 'etp_mixing' or why == 'recurrent_mixing':
+                return
+            if why == 'assumed_mixing':
+                self._report_assumed_mixing(eqn, self._hidden_derived_invar_positions(eqn))
+                return
+        self._track_position_layout(eqn)
 
-        # A *non-ETP* recurrent-weight mixing primitive that reads the hidden
-        # state (a plain ``dot_general``/``conv_general_dilated`` recurrent weight,
-        # as in a reservoir) couples the leading ``varshape`` positions just like
-        # the ETP matmul does. In the default ("without recurrence") mode it is
-        # likewise treated as a boundary so the hidden-to-hidden transition stays
-        # position-diagonal -- which is what makes
-        # ``is_diagonal_recurrence = not include_recurrent_mixing`` correct rather
-        # than a footgun (a cross-position-coupled transition driven by the cheap
-        # column-sum Jacobian is exactly what overflows the eligibility trace).
-        # Only ops that *read the hidden state* are skipped: a feed-forward input
-        # projection (``x @ W_in``) does not couple the recurrence and is kept.
-        # The set is deliberately narrow (matmul/conv only): within-position
-        # reductions/gathers over the ``num_state`` axis -- e.g. the ``gather`` that
-        # splits a stacked ``HiddenGroupState`` (ALIF ``V``/``a``) -- are NOT
-        # cross-position coupling and must remain in the transition (``jacrev_last_dim``
-        # already handles the resulting per-position block correctly).
-        if (
-            not self.include_recurrent_mixing
-            and eqn.primitive.name in _RECURRENT_WEIGHT_MIXING_PRIMITIVES
-            and self._eqn_consumes_hidden(eqn)
-        ):
-            return
-
-        # An opaque control-flow equation (while, or a scan/cond the
-        # canonicalizer left opaque) whose *body* applies a recurrent
-        # weight-mixing primitive to the carried hidden state couples the
-        # positions exactly like a top-level recurrent matmul -- so in the
-        # default mode it is likewise a boundary. Bodies that only mix
-        # loop constants (an input projection ``x @ W_in``) are kept.
-        if (
-            not self.include_recurrent_mixing
-            and (is_scan_primitive(eqn) or is_while_primitive(eqn) or is_cond_primitive(eqn))
-            and self._control_flow_mixes_hidden(eqn)
-        ):
+        if why == 'control_flow_mixing' and not self.include_recurrent_mixing:
+            # A direct read of two states that cannot share a group is a model
+            # error whether or not the equation is traced (#201).
+            self._check_direct_hidden_reads(
+                eqn, [v for v in eqn.invars if isinstance(v, Var) and v in self.hidden_invars])
+            if not any(v in self.feeds_hidden_outvars for v in eqn.outvars):
+                # No new hidden value depends on it, so no transition would
+                # hold it: leaving it out drops nothing (a write into a
+                # buffer that is not a hidden state, #249).
+                return
             emit(
                 kind=DiagnosticKind.CONTROL_FLOW_RECURRENT_MIXING,
                 level=DiagnosticLevel.WARNING,
                 message=(
-                    f'An opaque {eqn.primitive.name} whose body applies a '
-                    f'recurrent weight-mixing primitive to the carried hidden '
-                    f'state was excluded from the hidden-to-hidden transition '
+                    f'An opaque {eqn.primitive.name} reads a hidden-derived '
+                    f'value through an equation not proven to keep positions '
+                    f'({self.mixing_reason}), so it may couple positions. It '
+                    f'was excluded from the hidden-to-hidden transition '
                     f'(default "without recurrence" mode). Its temporal credit '
                     f'falls back to the zero-recurrence (e-prop) approximation; '
                     f'pass include_recurrent_mixing=True to trace through it.'
                 ),
-                context={'op_name': eqn.primitive.name},
+                context={'op_name': eqn.primitive.name, 'inner_op': self.mixing_reason},
             )
             return
 
@@ -1504,38 +1924,39 @@ class JaxprEvalForHiddenGroup(JaxprEvaluation):
             else:
                 other_invars.append(invar)
         if len(hidden_invars) > 0:
-            # A hidden invar may be used in multiple places.
-            # All places share a common tracer.
-            if len(hidden_invars) != 1:
-                paths = [str(self.invar_to_hidden_path[var]) for var in hidden_invars]
-                hidden_paths = "\n".join(paths)
-                raise ValueError(
-                    f'Currently, we only support one hidden state in a single equation. \n'
-                    f'{eqn}\n'
-                    f'The hidden states consumed by this equation are: \n'
-                    f'{hidden_paths}\n'
-                    f'If these states form one multi-component neuron, stack '
-                    f'them into a single array held by a '
-                    f'brainstate.HiddenGroupState (or HiddenTreeState) so the '
-                    f'equation consumes one hidden variable.'
-                )
-            hidden_var = hidden_invars[0]
+            # A hidden invar may be used in multiple places; all places share
+            # a common tracer. An equation that reads several hidden invars
+            # directly (``V - w``, or an opaque scan/while carrying a
+            # multi-state neuron, issue #201) joins the tracer of each of
+            # them, exactly as an equation reading values *derived* from
+            # several hidden states already does (see the loop below). Each
+            # tracer then reaches the equation's hidden outvars, so the states
+            # merge into one group whose transition has all of them as
+            # invars. The connection is per equation, hence conservative for
+            # a multi-output equation: carries of one opaque loop that do not
+            # depend on each other still merge (their cross Jacobian blocks
+            # are zero). States that cannot share a group (shape or layer
+            # filter) are rejected here, as before #201: the group pass
+            # would drop the term between them (see ``_simplify_hid2hid_tracer``).
+            self._check_direct_hidden_reads(eqn, hidden_invars)
             hidden_outvars = dict.fromkeys(outvar for outvar in eqn.outvars if outvar in self.hidden_outvars)
             needed_invars = dict.fromkeys(outvar for outvar in eqn.outvars if outvar not in self.hidden_outvars)
-            if hidden_var in self.active_tracers:
-                self.active_tracers[hidden_var].trace.append(eqn.replace())
-                self.active_tracers[hidden_var].other_invars.update(dict.fromkeys(other_invars))
-                self.active_tracers[hidden_var].invar_needed_in_oth_eqns.update(needed_invars)
-                self.active_tracers[hidden_var].connected_hidden_outvars.update(hidden_outvars)
-            else:
-                tracer = HiddenToHiddenGroupTracer(
-                    hidden_invar=hidden_var,
-                    connected_hidden_outvars=hidden_outvars,
-                    other_invars=dict.fromkeys(other_invars),
-                    invar_needed_in_oth_eqns=needed_invars,
-                    trace=[eqn.replace()]
-                )
-                self.active_tracers[hidden_var] = tracer
+            for hidden_var in dict.fromkeys(hidden_invars):
+                if hidden_var in self.active_tracers:
+                    tracer = self.active_tracers[hidden_var]
+                    tracer.trace.append(eqn.replace())
+                    tracer.other_invars.update(dict.fromkeys(other_invars))
+                    tracer.invar_needed_in_oth_eqns.update(needed_invars)
+                    tracer.connected_hidden_outvars.update(hidden_outvars)
+                else:
+                    # fresh containers per tracer: they are mutated in place
+                    self.active_tracers[hidden_var] = HiddenToHiddenGroupTracer(
+                        hidden_invar=hidden_var,
+                        connected_hidden_outvars=dict(hidden_outvars),
+                        other_invars=dict.fromkeys(other_invars),
+                        invar_needed_in_oth_eqns=dict(needed_invars),
+                        trace=[eqn.replace()]
+                    )
 
         # check whether this equation is used in other tracers
         for tracer in tuple(self.active_tracers.values()):
@@ -1545,6 +1966,50 @@ class JaxprEvalForHiddenGroup(JaxprEvaluation):
             # if not matched, skip
             if len(matched):
                 self._add_eqn_in_a_tracer(eqn, tracer)
+
+    def _feeds_hidden_outvars(self) -> Set[Var]:
+        """The variables of :attr:`jaxpr` that some hidden outvar depends on.
+
+        A backward sweep over the top-level equations: an equation any of
+        whose outvars is in the set adds its invars.
+        """
+        feeds: Set[Var] = set(self.hidden_outvars)
+        for eqn in reversed(self.jaxpr.eqns):
+            if any(isinstance(v, Var) and v in feeds for v in eqn.outvars):
+                feeds.update(v for v in eqn.invars if isinstance(v, Var))
+        return feeds
+
+    def _check_direct_hidden_reads(self, eqn: JaxprEqn, hidden_invars: List[Var]) -> None:
+        """Raise if ``eqn`` reads two hidden states that cannot share a group.
+
+        Their hidden-to-hidden Jacobian term would be dropped, and the online
+        gradient would silently deviate from BPTT. A coupling through a
+        derived value is only reported (``HIDDEN_COUPLING_DROPPED``).
+        """
+        paths = list(dict.fromkeys(self.invar_to_hidden_path[v] for v in hidden_invars))
+        for i, path1 in enumerate(paths):
+            for path2 in paths[i + 1:]:
+                if _group_split_reason(path1, path2, self.path_to_state) is None:
+                    continue
+                shape1 = self.path_to_state[path1].varshape
+                shape2 = self.path_to_state[path2].varshape
+                if shape1 != shape2:
+                    why = 'their varshapes differ'
+                    fix = ('give them the same varshape (broadcast the smaller '
+                           'state to the shape of the larger one), for example '
+                           'as components of one brainstate.HiddenGroupState')
+                else:
+                    why = 'they belong to different recurrence layers'
+                    fix = ('hold them in one recurrence layer, for example as '
+                           'components of one brainstate.HiddenGroupState')
+                raise ValueError(
+                    f'Equation {eqn.primitive.name!r} reads hidden states '
+                    f'{path1} (varshape {shape1}) and {path2} (varshape '
+                    f'{shape2}) directly, but they cannot share one hidden '
+                    f'group: {why}. The hidden-to-hidden Jacobian term '
+                    f'between them would be dropped, so the online gradient '
+                    f'would be wrong. To keep the coupling, {fix}.\n{eqn}'
+                )
 
     def _add_eqn_in_a_tracer(
         self,
@@ -1560,22 +2025,159 @@ class JaxprEvalForHiddenGroup(JaxprEvaluation):
             if outvar in self.hidden_outvars:
                 tracer.connected_hidden_outvars[outvar] = None
 
-    def _eqn_consumes_hidden(self, eqn: JaxprEqn) -> bool:
-        """Whether ``eqn`` reads a hidden-derived value.
+    def _position_layout(self, var: Any) -> Optional[_PositionLayout]:
+        """Where the positions of a hidden-derived *var* are, as far as proven (#213).
 
-        Returns ``True`` when any input variable is a previous hidden state
-        (:attr:`hidden_invars`) or a value transitively derived from one (tracked
-        by an active tracer's ``invar_needed_in_oth_eqns``). Used to decide
-        whether a recurrent-mixing primitive couples the hidden state and must be
-        excluded from the transition in the default grouping mode.
+        A hidden state has its own layout: its ``varshape`` first, then the
+        ``num_state`` axis of a ``HiddenGroupState``. A value derived from it
+        has a layout only through the equations :meth:`_track_position_layout`
+        follows. ``None`` means unknown.
         """
-        for invar in eqn.invars:
-            if isinstance(invar, Var) and invar in self.hidden_invars:
+        if not isinstance(var, Var):
+            return None
+        if var in self.position_layout:
+            return self.position_layout[var]
+        if var in self.hidden_invars:
+            varshape = tuple(self.path_to_state[self.invar_to_hidden_path[var]].varshape)
+            if _shape_of(var)[:len(varshape)] == varshape:
+                return _PositionLayout(
+                    varshape, frozenset(a for a, d in enumerate(varshape) if d > 1))
+        return None
+
+    @staticmethod
+    def _dot_output_axis(eqn: JaxprEqn, operand: int, axis: int) -> int:
+        """The output axis of ``axis`` of a non-contracted ``dot_general`` operand.
+
+        The output holds the batch dims (in the lhs order), then the lhs free
+        dims, then the rhs free dims.
+        """
+        (contract, batch) = eqn.params['dimension_numbers']
+        if axis in batch[operand]:
+            return list(batch[operand]).index(axis)
+        free = [
+            [d for d in range(len(_shape_of(v))) if d not in contract[i] and d not in batch[i]]
+            for i, v in enumerate(eqn.invars)
+        ]
+        return len(batch[0]) + (0 if operand == 0 else len(free[0])) + free[operand].index(axis)
+
+    def _dot_couples_positions(self, eqn: JaxprEqn, hidden_positions: Sequence[int]) -> Optional[bool]:
+        """Whether a ``dot_general`` that reads hidden-derived values couples positions.
+
+        ``True`` when it contracts an axis that carries positions of a hidden
+        operand (a recurrent weight: ``h @ W_rec``, ``concatenate([x, h]) @ W``).
+        ``False`` when provably not: every hidden operand has its positions as
+        the leading axes of one common varshape, and two hidden operands pair
+        them as batch dims (``einsum('nk,nk->n', I, I)``). Every output element
+        then depends on one position only. ``None`` when it cannot be decided
+        (#213).
+        """
+        (contract, batch) = eqn.params['dimension_numbers']
+        layouts = [self._position_layout(eqn.invars[j]) for j in hidden_positions]
+        for j, layout in zip(hidden_positions, layouts):
+            if layout is not None and layout.carriers & set(contract[j]):
                 return True
-        for tracer in self.active_tracers.values():
-            if find_matched_vars(eqn.invars, tracer.invar_needed_in_oth_eqns):
-                return True
+        known = [layout for layout in layouts if layout is not None]
+        if len(known) != len(layouts) or len({layout.varshape for layout in known}) != 1:
+            return None
+        if known[0].varshape is None:
+            return None
+        if len(hidden_positions) == 2:
+            pairs = dict(zip(batch[0], batch[1]))
+            if any(pairs.get(a) != a for a in known[0].carriers):
+                return None
         return False
+
+    def _track_position_layout(self, eqn: JaxprEqn) -> None:
+        """Record where ``eqn``'s outputs keep the positions of its hidden operands (#213).
+
+        Followed: elementwise, shape-preserving primitives
+        (``position_graph._POSITION_PRESERVING_PRIMITIVES``), ``concatenate``,
+        ``transpose``, ``broadcast_in_dim`` and a ``dot_general`` that couples no
+        positions. The positions stay the leading axes only when the equation
+        keeps them there. Any other equation (``reshape``, ``slice``,
+        ``gather``, ...) loses the layout, so a later ``dot_general`` on its
+        output stays a boundary and is reported.
+        """
+        if self.include_recurrent_mixing or not any(
+            isinstance(v, Var) and (v in self.position_layout or v in self.hidden_invars)
+            for v in eqn.invars
+        ):
+            return  # every dot is traced, or no input has a layout to carry
+        hidden_positions = self._hidden_derived_invar_positions(eqn)
+        layouts = [
+            layout for layout in (self._position_layout(eqn.invars[j]) for j in hidden_positions)
+            if layout is not None
+        ]
+        if not layouts or len(layouts) != len(hidden_positions):
+            return
+        varshapes = {layout.varshape for layout in layouts}
+        varshape = varshapes.pop() if len(varshapes) == 1 else None
+        carriers = frozenset().union(*(layout.carriers for layout in layouts))
+        r = 0 if varshape is None else len(varshape)
+        name = eqn.primitive.name
+        outvar = eqn.outvars[0]
+        if name in _POSITION_PRESERVING_PRIMITIVES:
+            shape = _shape_of(eqn.invars[hidden_positions[0]])
+            if any(_shape_of(eqn.invars[j]) != shape for j in hidden_positions):
+                return
+            for out in eqn.outvars:
+                if _shape_of(out) == shape:
+                    self.position_layout[out] = _PositionLayout(varshape, carriers)
+            return
+        if name == 'concatenate':
+            if eqn.params['dimension'] < r:
+                varshape = None
+        elif name == 'transpose':
+            perm = tuple(eqn.params['permutation'])
+            carriers = frozenset(i for i, a in enumerate(perm) if a in carriers)
+            if perm[:r] != tuple(range(r)):
+                varshape = None
+        elif name == 'broadcast_in_dim':
+            dims = tuple(eqn.params['broadcast_dimensions'])
+            carriers = frozenset(dims[a] for a in carriers)
+            if dims[:r] != tuple(range(r)):
+                varshape = None
+        elif name == 'dot_general':
+            if self._dot_couples_positions(eqn, hidden_positions) is not False:
+                return
+            carriers = frozenset(
+                self._dot_output_axis(eqn, j, a)
+                for j, layout in zip(hidden_positions, layouts) for a in layout.carriers
+            )
+            if any(self._dot_output_axis(eqn, j, a) != a
+                   for j in hidden_positions for a in range(r)):
+                varshape = None
+        else:
+            return
+        if varshape is not None and _shape_of(outvar)[:r] != varshape:
+            varshape = None
+        self.position_layout[outvar] = _PositionLayout(varshape, carriers)
+
+    def _report_assumed_mixing(self, eqn: JaxprEqn, hidden_positions: Sequence[int]) -> None:
+        """Report a ``dot_general`` excluded because its layout is not proven (#213)."""
+        paths = self._derived_hidden_paths(eqn, hidden_positions)
+        shapes = [_shape_of(eqn.invars[j]) for j in hidden_positions]
+        emit(
+            kind=DiagnosticKind.RECURRENT_MIXING_ASSUMED,
+            level=DiagnosticLevel.WARNING,
+            message=(
+                f'A dot_general reads a value derived from hidden state(s) '
+                f'{paths} (operand shape(s) {shapes}) whose position layout '
+                f'could not be proven, so it may couple positions. It was '
+                f'excluded from the hidden-to-hidden transition (default '
+                f'"without recurrence" mode), like a recurrent weight: its '
+                f'temporal credit falls back to the zero-recurrence (e-prop) '
+                f'approximation, and the states on either side of it may fall '
+                f'into different hidden groups. If it only contracts the state '
+                f'axis of a HiddenGroupState, write it as jnp.sum(x * c, axis=-1).'
+            ),
+            hidden_paths=tuple(paths),
+            context={
+                'op_name': eqn.primitive.name,
+                'dimension_numbers': eqn.params['dimension_numbers'],
+                'operand_shapes': shapes,
+            },
+        )
 
     def _hidden_derived_invar_positions(self, eqn: JaxprEqn) -> List[int]:
         """Positions of ``eqn.invars`` carrying a hidden-derived value.
@@ -1597,16 +2199,45 @@ class JaxprEvalForHiddenGroup(JaxprEvaluation):
                     break
         return positions
 
-    def _control_flow_mixes_hidden(self, eqn: JaxprEqn) -> bool:
-        """Whether a control-flow equation's body applies a recurrent
-        weight-mixing primitive to a hidden-derived input."""
+    def _body_mixing_reason(self, eqn: JaxprEqn) -> Optional[str]:
+        """Why a loop or call-like equation that reads hidden-derived values
+        may couple positions, or ``None`` when it is proven not to (#249).
+
+        Holds each body the operands reach (and the derivative rule of a custom
+        derivative call) to :func:`_jaxpr_mixing`, against the varshape of the
+        hidden states the operands derive from. Operands that derive from
+        states of different varshapes are not proven.
+        """
         positions = self._hidden_derived_invar_positions(eqn)
         if not positions:
-            return False
-        return any(
-            _jaxpr_mixes_from(sub, seeds, feedback)
-            for sub, seeds, feedback in _map_positions_to_subjaxpr_seeds(eqn, positions)
-        )
+            return None
+        name = eqn.primitive.name
+        varshapes = {
+            tuple(self.path_to_state[path].varshape)
+            for path in self._derived_hidden_paths(eqn, positions)
+        }
+        if len(varshapes) != 1:
+            return f'{name} (its operands derive from hidden states of varshapes {sorted(varshapes)})'
+        (varshape,) = varshapes
+        if name in CALL_PRIMITIVES:
+            return _call_mixing(eqn, positions, varshape, self.mixing_memo)
+        for sub, seeds, feedback in _map_positions_to_subjaxpr_seeds(eqn, positions):
+            why = _jaxpr_mixing(sub, seeds, feedback, varshape, self.mixing_memo)
+            if why is not None:
+                return f'{why} in {name}'
+        return None
+
+    def _derived_hidden_paths(self, eqn: JaxprEqn, positions: Sequence[int]) -> List[Path]:
+        """The paths of the hidden states the operands of *eqn* at *positions* derive from."""
+        paths = []
+        for j in positions:
+            invar = eqn.invars[j]
+            if invar in self.hidden_invars:
+                paths.append(self.invar_to_hidden_path[invar])
+            for tracer in self.active_tracers.values():
+                if invar in tracer.invar_needed_in_oth_eqns:
+                    paths.append(self.invar_to_hidden_path[tracer.hidden_invar])
+        return list(dict.fromkeys(paths))
 
     def _attach_snap_pattern(self, group: HiddenGroup) -> HiddenGroup:
         """Derive and attach this group's SnAp-n neighbourhood, if one is asked for.
@@ -2161,8 +2792,9 @@ def find_hidden_groups_from_jaxpr(
     control_flow : ControlFlowPolicy, optional
         The :class:`~braintrace.ControlFlowPolicy` governing how opaque
         control-flow equations touching hidden states are handled
-        (``'opaque-fwd'`` keeps a weight-free while/scan/cond as an opaque
-        forward node; ``'error'`` raises as before Phase 3).
+        (``'opaque-fwd'`` keeps a weight-free while/cond, or a scan without
+        an ETP primitive, as an opaque forward node; ``'error'`` raises as
+        before Phase 3).
     descended_scan_eqn_ids : frozenset of int, optional
         ``id()`` values of scan equations rewritten by structured scan descent
         (Phase 4); skipped by this walker.

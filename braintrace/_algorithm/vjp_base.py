@@ -16,14 +16,22 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Callable, Dict, Tuple, Any, List, Optional, Sequence
 
 import brainstate
 import jax
 import jax.numpy as jnp
+import numpy as np
 import brainunit as u
+from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero
 
-from braintrace._input_data import has_multistep_data
+from braintrace._input_data import (
+    MultiStepData,
+    conform_inputs,
+    has_multistep_data,
+    is_input,
+)
 from braintrace._state_management import assign_state_values_v2
 from braintrace._typing import (
     Path,
@@ -41,11 +49,16 @@ from braintrace._typing import (
     dG_State,
 )
 from braintrace._compiler import ControlFlowPolicy, DEFAULT_MAX_JACOBIAN_ELEMENTS
+from braintrace._compiler.diagnostics import DiagnosticKind, DiagnosticLevel, emit
+from braintrace._compiler.online_credit import OnlineCreditGraph, credit_message
 from braintrace._op import is_snap_anchored
 from ._common import FixedRandomFeedback, _update_dict
 from .axes import ETraceConfig
-from .base import ETraceAlgorithm
+from .base import ETraceAlgorithm, descended_scan_length
 from .vjp_graph_executor import ETraceVjpGraphExecutor
+
+# guards the once-per-weight online-credit records (#199) when threads trace at once
+_ONLINE_CREDIT_LOCK = threading.RLock()
 
 __all__ = [
     'ETraceVjpAlgorithm',  # the base class for the eligibility trace algorithm with the VJP gradient computation
@@ -405,6 +418,12 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
     - ``._update_etrace_data()``: update the eligibility trace data.
     - ``._assign_etrace_data()``: assign the eligibility trace data to the states.
     - ``._get_etrace_data()``: get the eligibility trace data.
+
+    An algorithm with a stateful trace filter (``trace_filter='kappa'``) also
+    overrides ``._get_trace_filter_data()``, ``._assign_trace_filter_data()``,
+    ``._advance_trace_filter()`` and ``._previous_filtered_trace()``. The filter
+    is advanced in the forward pass and carried through ``._true_update_fun()``
+    next to the trace, never read or written in the backward pass (#257).
     """
 
     __module__ = 'braintrace'
@@ -522,16 +541,37 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
         # super initialization
         super().__init__(model=model, name=name, graph_executor=graph_executor)
 
-        # the update rule
+        # the update rule. Symbolic zeros tell the backward rule which outputs and
+        # states the loss reads, which the online-credit check needs (#199).
         self._true_update_fun = jax.custom_vjp(self._update_fn)
         self._true_update_fun.defvjp(
-            fwd=self._update_fn_fwd,
-            bwd=self._update_fn_bwd
+            fwd=self._update_fn_fwd_primal,
+            bwd=self._update_fn_bwd_cotangent,
+            symbolic_zeros=True,
         )
+        self._online_credit: Optional[OnlineCreditGraph] = None
+        self._online_credit_reported: set = set()
 
     def _assert_compiled(self) -> None:
         if not self.is_compiled:
             raise ValueError('The etrace algorithm has not been compiled. Please call `compile_graph()` first. ')
+
+    def _conform_inputs(self, args: Tuple[Any, ...]) -> Tuple[Any, ...]:
+        """*args* conformed to the compiled example inputs (#227, #241).
+
+        The update replays the jaxpr traced at ``compile_graph()`` on the leaves
+        of *args*, and a :class:`brainunit.Quantity` loses its unit there. One
+        step of *args* is compared with the example inputs first: a lossless
+        upcast within a dtype category and a Python scalar take the compiled
+        dtype, as in JAX; a plain array stands for unit 1 and a list for a tuple.
+        Any other difference in shape, dtype, unit or structure raises a
+        ``TypeError`` that names each differing leaf, before any state is read.
+        See :func:`braintrace._input_data.conform_inputs`.
+        """
+        compiled = self.graph.module_info.input_signature
+        if compiled is None:
+            return args
+        return conform_inputs(compiled, args, f'{type(self).__name__}.update()')
 
     # ------------------------------------------------------------------ #
     # axis: recurrence_scope
@@ -542,6 +582,139 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
         if self.is_compiled:
             self._assert_recurrence_scope_is_honoured()
             self._assert_relations_are_snap_anchored()
+            self._report_online_credit()
+
+    # ------------------------------------------------------------------------
+    # online credit (#199)
+    # ------------------------------------------------------------------------
+
+    def _online_credit_model(self) -> Optional[bool]:
+        """Whether the learning signal credits old hidden values; ``None`` if
+        the check does not apply.
+
+        The check models a learning signal that is the true ``dL/dh`` of a step
+        (``'symmetric'``; ``'bootstrapped'`` only adds credit to plain
+        parameters) and traces that follow hidden groups. A random feedback
+        projection, a modulatory signal and a random-projection trace credit
+        weights differently, so they are not checked.
+        """
+        if self.config.learning_signal not in ('symmetric', 'bootstrapped'):
+            return None
+        if self.config.trace_factorization == 'random_projection':
+            return None
+        return self.graph_executor.is_multi_step_vjp
+
+    def _algorithm_name(self) -> str:
+        name = type(self).__name__
+        return f"{name}(vjp_method='multi-step')" if self.graph_executor.is_multi_step_vjp else name
+
+    def _add_records(self, records: Sequence[Any]) -> None:
+        graph = self.graph_executor._compiled_graph
+        if records and graph is not None:
+            self.graph_executor._compiled_graph = graph._replace(
+                diagnostics=tuple(graph.diagnostics) + tuple(records))
+
+    def _credit_record(self, finding: Any, level: DiagnosticLevel, stage: str) -> Any:
+        assert self._online_credit is not None
+        old = bool(self.graph_executor.is_multi_step_vjp)
+        return emit(
+            kind=(DiagnosticKind.ONLINE_GRADIENT_ZERO if finding.zero
+                  else DiagnosticKind.ONLINE_GRADIENT_PARTIAL),
+            level=level,
+            message=credit_message(
+                finding, self._online_credit, self._algorithm_name(), old,
+                self.config.recurrence_scope in ('coupled', 'sparse_n'), stage),
+            weight_path=finding.weight_path,
+            hidden_paths=finding.hidden_paths,
+            context={'through': finding.through, 'stage': stage},
+            stacklevel=4,
+        )
+
+    def _report_online_credit(self) -> None:
+        """Record, at compile time, the weights an online gradient misses.
+
+        The loss is not known yet, so a zero is recorded at INFO level under the
+        assumption that the loss reads only the model outputs; the backward rule
+        re-checks it with the outputs and states the loss does read.
+        """
+        old = self._online_credit_model()
+        with _ONLINE_CREDIT_LOCK:
+            if old is None:
+                self._online_credit = None
+                return
+            if (self._online_credit is not None
+                    and self._online_credit.graph.module_info is self.graph.module_info):
+                return  # this graph is reported already
+            self._online_credit = OnlineCreditGraph(self.graph)
+            self._online_credit_reported = set()
+            self._add_records([
+                self._credit_record(f, DiagnosticLevel.INFO, 'compile')
+                for f in self._online_credit.find(old)])
+
+    def _check_online_credit(self, args: Any, grads: Any) -> None:
+        """Record once per weight whose online gradient is zero for this loss.
+
+        Runs in the backward rule, where the cotangents show which step outputs
+        and new state values the loss reads: a symbolic zero is not read. The
+        record is a WARNING, except under a multi-step VJP: given one step, it
+        is zero within this call only, and a later call of two or more steps
+        credits the path, so it is an INFO record.
+        """
+        credit = self._online_credit
+        old = self._online_credit_model()
+        if credit is None or old is None:
+            return
+        if old and has_multistep_data(*args):
+            chunks = [x for x in jax.tree.leaves(args, is_leaf=is_input)
+                      if isinstance(x, MultiStepData)]
+            steps = {int(jnp.shape(leaf)[0]) for x in chunks for leaf in jax.tree.leaves(x.data)}
+            if steps != {1}:
+                return  # a multi-step VJP credits every path within the call
+        dg_out, dg_hiddens, dg_others = grads[:3]
+
+        def read(tree: Any) -> bool:
+            leaves = jax.tree.leaves(tree, is_leaf=lambda x: isinstance(x, SymbolicZero))
+            return any(not isinstance(leaf, SymbolicZero) for leaf in leaves)
+
+        out_leaves = jax.tree.leaves(dg_out, is_leaf=lambda x: isinstance(x, SymbolicZero))
+        if len(out_leaves) != len(credit.model_outputs):
+            return  # cannot match the outputs: do not guess
+        used = [v for v, ct in zip(credit.model_outputs, out_leaves)
+                if not isinstance(ct, SymbolicZero)]
+        for vals in (dg_hiddens, dg_others):
+            for path, ct in vals.items():
+                if not read(ct):
+                    continue
+                if path not in credit.state_outvars:
+                    return  # an unknown state is read: do not guess
+                used.extend(credit.state_outvars[path])
+        level = DiagnosticLevel.INFO if old else DiagnosticLevel.WARNING
+        findings = credit.find(old, used, partial=False)
+        with _ONLINE_CREDIT_LOCK:  # once per weight, also when threads trace at once
+            if credit is not self._online_credit:
+                return  # compiled again meanwhile
+            records = []
+            try:
+                for finding in findings:
+                    if finding.weight_path in self._online_credit_reported:
+                        continue
+                    records.append(self._credit_record(finding, level, 'gradient'))
+                    self._online_credit_reported.add(finding.weight_path)
+            finally:
+                self._add_records(records)
+
+    def _update_fn_fwd_primal(self, *primals: Any) -> Any:
+        # symbolic zeros wrap every primal leaf; the forward rule needs the values
+        values = jax.tree.map(
+            lambda p: p.value if isinstance(p, CustomVJPPrimal) else p, primals,
+            is_leaf=lambda x: isinstance(x, CustomVJPPrimal))
+        return self._update_fn_fwd(*values)
+
+    def _update_fn_bwd_cotangent(self, fwd_res: Any, grads: Any) -> Any:
+        self._check_online_credit(fwd_res[4], grads)
+        grads = jax.tree.map(_instantiate_zero, grads,
+                             is_leaf=lambda x: isinstance(x, SymbolicZero))
+        return self._update_fn_bwd(fwd_res, grads)
 
     def _assert_recurrence_scope_is_honoured(self) -> None:
         """Raise if a non-diagonal ``recurrence_scope`` cannot be delivered.
@@ -573,15 +746,17 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
             for r in self.graph.hidden_param_op_relations
         )
         groups = sum(g.descent is not None for g in self.graph.hidden_groups)
-        if relations or groups:
+        length = descended_scan_length(self.graph)
+        if length is not None:
             raise NotImplementedError(
                 f"recurrence_scope={scope!r} is not honoured inside a "
                 f'descended scan ({relations} ETP relation(s) and {groups} '
-                f'hidden group(s) were discovered inside a scan body, whose '
-                f'transition is always analysed with diagonal recurrence). Use '
-                f"recurrence_scope='diagonal', or keep the recurrent weights "
-                f"outside the scan body, or set "
-                f"ControlFlowPolicy(scan_descent='off')."
+                f'hidden group(s) were discovered inside the body of a '
+                f'length-{length} scan, whose transition is always analysed '
+                f"with diagonal recurrence). Use recurrence_scope='diagonal', "
+                f'keep the recurrent weights outside the scan body, or unroll '
+                f'the scan with ControlFlowPolicy(scan_unroll_limit={length}) '
+                f'(compile time grows with the length).'
             )
 
     def _assert_relations_are_snap_anchored(self) -> None:
@@ -757,6 +932,16 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
         Any
             The model output.
 
+        Raises
+        ------
+        TypeError
+            If one step of the inputs differs from the example inputs given to
+            ``compile_graph()`` in shape, dtype, unit or structure, other than by
+            a lossless upcast within a dtype category or a Python scalar (both
+            cast to the compiled dtype, as in JAX), a plain array for unit 1, or
+            a list for a tuple. Raised before any state is read; the message
+            names each differing leaf and its remedies (#227, #241).
+
         Notes
         -----
         Suppose all inputs have the shape of ``(10,)``.
@@ -840,6 +1025,7 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
 
         # check the compilation
         self._assert_compiled()
+        args = self._conform_inputs(args)
 
         # state values
         weight_vals = {
@@ -854,8 +1040,12 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
             key: st.value
             for key, st in self.other_states.items()
         }
-        # etrace data
+        # etrace data, and the trace filter's (None without a filter). The
+        # filter travels next to the trace through `_true_update_fun` -- an
+        # argument in, a result out -- so that an outer transform (the per-lane
+        # vmap of `compile(..., vmap=True)`, a scan) sees it as data (#257).
         last_etrace_vals = self._get_etrace_data()
+        last_filter_vals = self._get_trace_filter_data()
 
         # Optional per-call auxiliary data (e.g. a neuromodulatory signal) that
         # a subclass needs inside `_compute_learning_signal` but that must not be
@@ -879,13 +1069,13 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
             out,
             hidden_vals,
             other_vals,
-            new_etrace_vals
+            (new_etrace_vals, new_filter_vals),
         ) = self._true_update_fun(
             args,
             weight_vals,
             hidden_vals,
             other_vals,
-            last_etrace_vals,
+            (last_etrace_vals, last_filter_vals),
             self.running_index.value,
             aux,
         )
@@ -908,6 +1098,7 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
         # It's logic may be different for different etrace algorithms.
         #
         self._assign_etrace_data(new_etrace_vals)  # call the protocol method
+        self._assign_trace_filter_data(new_filter_vals)
 
         # update the running index
         running_index = self.running_index.value + 1
@@ -922,10 +1113,10 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
         weight_vals: WeightVals,
         hidden_vals: HiddenVals,
         oth_state_vals: StateVals,
-        etrace_vals: ETraceVals,
+        trace_vals: Tuple[ETraceVals, Any],
         running_index: Any,
         aux: Any = None,
-    ) -> Tuple[Outputs, HiddenVals, StateVals, ETraceVals]:
+    ) -> Tuple[Outputs, HiddenVals, StateVals, Tuple[ETraceVals, Any]]:
         """
         The main function to update the [model] and the [eligibility trace] states.
 
@@ -940,7 +1131,12 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
           - the model output
           - the updated hidden states
           - the updated other states
-          - the updated eligibility trace states
+          - the updated eligibility trace states and trace filter, a pair
+
+        ``trace_vals`` is the pair ``(etrace_vals, filter_vals)``: the trace and
+        the trace filter's values (``None`` without a filter). The filter
+        advances here exactly as in ``_update_fn_fwd``, so a step that is not
+        differentiated advances it too.
 
         Note that the weight values are assumed not changed in this function.
 
@@ -950,6 +1146,7 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
         ``_compute_learning_signal``.
         """
         input_is_multi_step = has_multistep_data(*args)
+        etrace_vals, filter_vals = trace_vals
 
         # state value assignment
         assign_state_values_v2(self.param_states, weight_vals, write=False)
@@ -976,6 +1173,7 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
             init_etrace=etrace_vals if etrace_stepper is not None else None,
         )
 
+        old_etrace_vals = etrace_vals
         if final_etrace is not None:
             # fused path: the executor already rolled the eligibility trace in-loop.
             etrace_vals = final_etrace
@@ -995,8 +1193,16 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
                 input_is_multi_step,
             )
 
+        # the trace filter advances on the trace the backward pass would pair:
+        # the new trace under single-step VJP, the start trace (the trace
+        # before this call) under multi-step VJP
+        _, filter_vals = self._advance_trace_filter(
+            filter_vals,
+            old_etrace_vals if self.graph_executor.is_multi_step_vjp else etrace_vals,
+        )
+
         # returns
-        return out, hidden_vals, oth_state_vals, etrace_vals
+        return out, hidden_vals, oth_state_vals, (etrace_vals, filter_vals)
 
     def _update_fn_fwd(
         self,
@@ -1004,10 +1210,10 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
         weight_vals: WeightVals,
         hidden_vals: HiddenVals,
         othstate_vals: StateVals,
-        etrace_vals: ETraceVals,
+        trace_vals: Tuple[ETraceVals, Any],
         running_index: int,
         aux: Any = None,
-    ) -> Tuple[Tuple[Outputs, HiddenVals, StateVals, ETraceVals], Any]:
+    ) -> Tuple[Tuple[Outputs, HiddenVals, StateVals, Tuple[ETraceVals, Any]], Any]:
         """
         The forward function to update the [model] and the [eligibility trace] states when computing
         the VJP gradients.
@@ -1028,15 +1234,17 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
               * the model output
               * the updated hidden states
               * the updated other states
-              * the updated eligibility trace states
+              * the updated eligibility trace states and trace filter, a pair
 
         - The second part is the data used for backward gradient computation:
               * the residuals of the model
-              * the eligibility trace data at the current/last time step
+              * the eligibility trace data at the current/last time step,
+                filtered when a trace filter is active
               * the weight id to its value mapping
               * the running index
         """
         input_is_multi_step = has_multistep_data(*args)
+        etrace_vals, filter_vals = trace_vals
 
         # state value assignment
         assign_state_values_v2(self.param_states, weight_vals, write=False)
@@ -1085,14 +1293,25 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
 
         # returns
         old_etrace_vals = etrace_vals
-        fwd_out = (out, hiddens, oth_states, new_etrace_vals)
-        fwd_res = (
-            residuals,
+        # The trace filter advances here, in the forward pass, on the trace the
+        # backward pass pairs with the learning signal; the backward pass gets
+        # the filtered trace as a residual. Advancing it in the backward pass
+        # instead -- a state write there -- escapes an outer vmap: JAX batches
+        # the backward rule in a vmap of its own, so the write leaks that
+        # vmap's tracer and the read sees the lane axis the per-lane rule does
+        # not expect (#257).
+        paired_etrace_vals, new_filter_vals = self._advance_trace_filter(
+            filter_vals,
             (
                 old_etrace_vals
                 if self.graph_executor.is_multi_step_vjp else
                 new_etrace_vals
             ),
+        )
+        fwd_out = (out, hiddens, oth_states, (new_etrace_vals, new_filter_vals))
+        fwd_res = (
+            residuals,
+            paired_etrace_vals,
             weight_vals,
             running_index,
             args,  # threaded to _update_fn_bwd for the learning-signal hook
@@ -1109,8 +1328,10 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
             (self._inject_exit_cotangent(hiddens, aux)
              if self.config.learning_signal == 'bootstrapped' else None),
             # Single-step with a hidden output bypass (#185): the bypass learning
-            # signal dL^t/dh^{t-1} pairs with the *previous* trace e^{t-1}.
-            (old_etrace_vals if self._has_hidden_output_bypass() else None),
+            # signal dL^t/dh^{t-1} pairs with the *previous* trace e^{t-1}
+            # (filtered, under a trace filter: the filter before this step).
+            (self._previous_filtered_trace(filter_vals, old_etrace_vals)
+             if self._has_hidden_output_bypass() else None),
         )
         return fwd_out, fwd_res
 
@@ -1306,9 +1527,7 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
         #
         # [3a] Single-step hidden output bypass (#185): an output read from
         # h^{t-1} without going through h^t carries the learning signal
-        # dL^t/dh^{t-1}, which pairs with the previous trace e^{t-1}. Solved
-        # *before* the main contraction, which may advance stateful trace
-        # filters.
+        # dL^t/dh^{t-1}, which pairs with the previous trace e^{t-1}.
         #
         dg_weights_prev = None
         if prev_etrace_vals is not None:
@@ -2007,3 +2226,72 @@ class ETraceVjpAlgorithm(ETraceAlgorithm):
             The eligibility trace data.
         """
         raise NotImplementedError
+
+    def _get_trace_filter_data(self) -> Any:
+        """The trace filter's values, or ``None`` without a filter.
+
+        The default is ``None``. An algorithm with a stateful trace filter
+        returns its values; they reach :meth:`_advance_trace_filter` and
+        :meth:`_previous_filtered_trace` through the forward pass.
+        """
+        return None
+
+    def _assign_trace_filter_data(self, filter_vals: Any) -> None:
+        """Store the trace filter's values after a step (no-op by default).
+
+        Parameters
+        ----------
+        filter_vals : Any
+            What :meth:`_advance_trace_filter` returned as the new filter.
+        """
+        del filter_vals
+
+    def _advance_trace_filter(self, filter_vals: Any, etrace_vals: Any) -> Tuple[Any, Any]:
+        """Advance the trace filter on the trace the backward pass pairs.
+
+        Called in the forward pass, once per step, never in the backward
+        pass. The default, for an algorithm without a filter, passes the
+        trace through.
+
+        Parameters
+        ----------
+        filter_vals : Any
+            The filter before this step, from :meth:`_get_trace_filter_data`.
+        etrace_vals : Any
+            The trace the backward pass contracts with the learning signal.
+
+        Returns
+        -------
+        tuple
+            ``(trace for the backward pass, new filter values)``.
+        """
+        return etrace_vals, filter_vals
+
+    def _previous_filtered_trace(self, filter_vals: Any, etrace_vals: Any) -> Any:
+        """The previous trace the hidden output bypass pairs (#185).
+
+        Parameters
+        ----------
+        filter_vals : Any
+            The filter before this step.
+        etrace_vals : Any
+            The trace before this step.
+
+        Returns
+        -------
+        Any
+            ``etrace_vals`` by default; the filter before this step under a
+            trace filter.
+        """
+        del filter_vals
+        return etrace_vals
+
+
+def _instantiate_zero(ct: Any) -> Any:
+    """A concrete zero in place of a symbolic one (the cotangent's own type)."""
+    if not isinstance(ct, SymbolicZero):
+        return ct
+    shape, dtype = getattr(ct.aval, 'shape'), getattr(ct.aval, 'dtype')
+    if dtype == jax.dtypes.float0:
+        return np.zeros(shape, dtype=jax.dtypes.float0)
+    return jnp.zeros(shape, dtype)

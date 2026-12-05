@@ -1,6 +1,607 @@
 # Release Notes
 
 
+## Version 0.3.1
+
+A fix release for batched and online learners. A batched learner (`compile(...,
+vmap=True)`) now resets its traces (#255) and runs e-prop's trace filter
+(#257). An in-step read conflict no longer blocks independent cuts (#248), a
+jit's constants are hoisted out of a checkpoint body when it is inlined (#251),
+and the hidden-group walker looks inside call-like equations and custom
+derivative rules (#249).
+
+### Fixes
+
+- **E-prop's trace filter runs under `compile(..., vmap=True)` (#257).** With
+  `kappa_filter_decay > 0`, the first `etrace_grad` of a batched learner
+  raised (`UnexpectedTracerError` with a dense `Linear`, a CSR shape assertion
+  with a `SparseLinear`). The filter was advanced in the custom VJP's backward
+  rule, by a state write there. JAX batches that rule in a vmap of its own, so
+  the write leaked its tracer, and the read saw the filter with its lane axis
+  where the per-lane rule expects none. The filter now advances in the forward
+  pass, next to the trace: it enters `_true_update_fun` with the trace and
+  leaves with it, and the backward pass gets the filtered trace (and, for a
+  hidden output bypass, the filter before the step) as residuals. A batched
+  gradient is the sum of the unbatched lanes' gradients. Unbatched gradients
+  under `etrace_grad` are bit-identical. One change: a call that is not
+  differentiated (a plain `learner(x)`, `etrace_evolve`) now advances the
+  filter too; before, only differentiated calls did. On single-step calls the
+  filter so advances with the trace, every step, as e-prop defines it. A
+  `MultiStepData` call still advances it once, not once per step (#259).
+  New `ETraceVjpAlgorithm` hooks for a stateful filter:
+  `_get_trace_filter_data`, `_assign_trace_filter_data`,
+  `_advance_trace_filter`, `_previous_filtered_trace`.
+
+- **A batched learner resets its traces (#255).** `compile(..., vmap=True)`
+  returns an `ETraceVmap`, which inherited `brainstate.nn.Module`'s no-op
+  `reset_state`: `reset_state()` left every lane's eligibility traces and
+  `running_index` as the last call left them, so each later `etrace_grad` or
+  `etrace_evolve` started from the previous sequence's traces. It now
+  delegates to the wrapped learner's `reset_state`, which zeroes the traces
+  with their lane axis. A `batch_size` is refused there, since it would add a
+  second batch axis.
+
+- **A conflict of in-step reads blocks only its sources (#248).** When the
+  in-step read planner (#239) found one conflict, it cut no read of the
+  graph: an independent read that could be cut exactly, through another
+  source, stayed double counted (`_ConflictPlusCut`: `Wg` was 1.0 off BPTT at
+  T = 1). A source with a conflict of its own now keeps the total derivative
+  on every read. The conflicts between sources (a state with a cut and a kept
+  read of one source, an equation that cannot serve both worlds) are
+  recomputed without the blocked sources, and their sources blocked in turn,
+  until none is found.
+  The cuts of the other sources are applied. `new_read_conflicts` lists every
+  conflict, `new_read_exact` stays `False`, and the
+  `HIDDEN_NEW_READ_DOUBLE_COUNT` record names the blocked sources
+  (`context['blocked']`). Graphs without a conflict are unchanged.
+
+- **A `jit` with constants inside a `checkpoint` no longer breaks
+  differentiation (#251).** `inline_jit_calls` inlined the jit into the
+  checkpoint's body and attached the jit's constants to that body. A
+  checkpoint body is an open jaxpr, so JAX's `remat_jvp` raised an
+  `AssertionError` when any algorithm (or `jax.jvp`/`jax.grad`) differentiated
+  the rewritten jaxpr. The constants now become leading operands of the
+  checkpoint equation, bound as constants of the enclosing jaxpr. A jit with
+  constants in another open body (`shard_map`) is kept, where it was inlined
+  with unbound constants.
+
+- **The hidden-group walker looks inside call-like equations (#249).** Under
+  diagonal recurrence (`include_recurrent_mixing=False`: D-RTRL, e-prop,
+  pp_prop, ES-D-RTRL) the walker leaves a recurrent `dot_general`/`conv` on a
+  hidden-derived value out of the position-diagonal transition, and reported
+  an opaque `scan`/`while`/`cond` whose body applied one. The same matmul
+  inside a call the canonicalizer keeps (`custom_jvp`, `custom_vjp`,
+  `checkpoint`, `closed_call`, a `jit` nested in one of them) was traced into
+  the transition, so the transition coupled positions while the group
+  reported `is_diagonal_recurrence=True`; the trace then rolled the
+  cross-position terms, with no report. So did any other position-mixing
+  equation in a call or a loop body (a roll, a permutation, a mean, a
+  permuting scatter), and one only in a `custom_jvp`'s JVP rule.
+  - The walker now holds the body of every loop and call-like equation that
+    reads a hidden-derived value, and the derivative a `custom_jvp`/
+    `custom_vjp` is differentiated with (its JVP rule, its backward
+    function), to the allow-list of the in-step read cuts (#239): every
+    floating equation on the path from the hidden operands must be proven to
+    keep positions (elementwise on the full position shape, an
+    `optimization_barrier`, a scatter with only its operand on the path, or a
+    loop or call proven in turn). Integer and boolean values carry no
+    derivative and are not followed. Anything else is mixing: the equation
+    is left out of the transition and reported
+    (`CONTROL_FLOW_RECURRENT_MIXING`, whose message and
+    `context['inner_op']` now name the equation not proven). What cannot be
+    seen into fails closed: a body that does not take the call's operands
+    one to one, a derivative that cannot be traced, operands derived from
+    states of different varshapes.
+  - D-RTRL through a matmul in a call now equals D-RTRL through the same
+    matmul at the top level. A surrogate spike function, `jax.nn.relu`, a
+    `checkpoint` of elementwise code, a constant scatter-added into the state
+    and an identity with a barrier in its JVP rule stay in the transition.
+  - The report is emitted only when a new hidden value depends on the
+    equation, since otherwise no transition would hold it (a spike deposit
+    into a delay buffer that is not a hidden state). A loop or call that
+    reads two hidden states that cannot share a group still raises.
+  - The verdict of a custom derivative call is memoised on its rule, the
+    arguments the rule is bound to (`nondiff_argnums`, a `functools.partial`)
+    and its body, so a chain of calls whose rules apply the inner call again
+    is traced once per call, and calls that share a rule are judged apart.
+  - Top-level equations keep the narrower rule (a roll or a permutation at
+    the top level still stays in the transition, #233). Under
+    `include_recurrent_mixing=True` every loop and call is traced in, as
+    before. `closed_call` is also recognised under its current JAX name,
+    `eval_jaxpr`.
+
+## Version 0.3.0
+
+A correctness release for online learning. Under the default
+`vjp_method='single-step'`, in-step reads of new hidden values are no longer
+counted twice (#239), and a learner conforms its inputs to the example inputs
+it was compiled with, or refuses them, where it used to run them silently at
+the wrong scale or dtype (#227, #241). A weight whose online gradient is zero
+by construction, and a hidden coupling that the grouping drops, are now
+reported (#199, #201). Substep scans, descended scans and `HiddenGroupState`
+models compile in more cases, and SnAp-n keeps its position pattern through
+rolled loops and spiking neurons.
+
+Read *Behavior changes* before upgrading: single-step gradients change on
+graphs with a cut read, `HiddenPerturbation` has three new trailing fields,
+and some calls that used to run are refused. The requirements are those of
+0.2.8.
+
+### Fixes
+
+- **A learner conforms its inputs to the example inputs it was compiled
+  with (#227, #241).** A learner replays the jaxpr traced at
+  `compile_graph()` on the leaves of its inputs, without a retrace. An input
+  of another dtype therefore failed deep inside the replay, with a JAX error
+  naming an internal primitive (a float32 input to a learner compiled with
+  float64: `lax.dynamic_update_slice requires arguments to have the same
+  dtypes`), or ran a program traced for other values. A `Quantity` lost its
+  unit: an input of `1000 mV` to a learner compiled with volts ran as
+  `1000 V`, and the outputs and `dL/dW` were 1000 times too large, without
+  an error; an input in another dimension failed with a `UnitMismatchError`
+  from a retrace of the model. The update now compares one step of its
+  inputs with the example inputs first, before any state is read:
+  - a lossless upcast within a dtype category (`float16` or `bfloat16` to
+    `float32` or `float64`, `float32` to `float64`, `int8` to `int32`,
+    `complex64` to `complex128`) is cast to the compiled dtype, which gives
+    the result of a cast by hand, bit for bit. A Python scalar, or another
+    weak-typed value, takes the compiled dtype as in JAX: `2` for a float,
+    and under x64 `2.0` for a float32. Under a transformation the cast is one
+    `convert_element_type` and no retrace;
+  - a plain array stands for a `Quantity` in unit 1 and the reverse, and a
+    list for a tuple;
+  - any other difference in shape, dtype, unit or structure raises
+    `TypeError`. It names each differing leaf by its key path
+    (`args[0]['b']`), the compiled and the given value (`float32[3] in V`,
+    `float32[3] in mV`) and every remedy that applies (`.astype(float32)`,
+    `pass a Python float or a float32 scalar`, `.in_unit(V)`, `pass a plain
+    array`, or a learner compiled with such an input).
+
+  A `MultiStepData` is compared per step and cast whole. The signature is
+  recorded in the new `ModuleInfo.input_signature`, and the public
+  `ModuleInfo.jaxpr_call` conforms its inputs in the same way, at trace time
+  under a transformation.
+- **Single-step signals no longer count in-step reads twice (#239).** Under
+  `vjp_method='single-step'` the learning signal of a hidden state `h_k` is
+  read off its perturbation, and every reader of the new `h_k` in the step saw
+  it perturbed. When the update of another state `h_j` reads the new `h_k`
+  (a synaptic current read by the membrane potential, `g -> V`; the STP
+  utilisation read by the resources, `u -> x`; the LSTM cell read by the
+  output, `c -> h`), the eligibility trace of `h_j` already carries the path
+  `W -> h_k -> h_j`, and the signal of `h_k` counted it again. On 15 models
+  at one step from a zero state, 60 of 90 (model, algorithm) configurations
+  were off BPTT, at 2.000x on `LSTMCell` and `ALIF_ExpCu_Dense_Layer`; all 90
+  now equal BPTT (f64, 1e-12), and single-step D-RTRL equals BPTT at 10 steps
+  on the diagonal SNN layers, where it was 0.43 to 0.87 off. The compiler now
+  cuts a read only when the traces carry it, within the step and across
+  steps: every relation whose groups include `h_k`'s group also includes
+  `h_j`'s, `h_k` and `h_j` share a hidden group, and every equation on the
+  read is computed by the group transition (`HiddenGroup.carried_vars`) and
+  is proven position-preserving (elementwise): an allow-listed elementwise
+  primitive on the full position shape, or a `custom_jvp`/`checkpoint` call
+  whose body (and derivative rule) is made of them. A cut read sees the
+  unperturbed value, and an equation that serves
+  both a cut read and the outputs is emitted twice. Reads through an ETP op
+  without gradient, reads of a state in no group and reads that no trace
+  carries are kept. The graph records the cut reads (`HIDDEN_NEW_READ_CUT`,
+  INFO). When a read cannot be cut although a trace carries it in-step (the
+  relations disagree; the read crosses hidden groups or goes through an
+  equation the transition leaves out or that is not proven
+  position-preserving, such as a `dot_general`, a `roll`, a reduction, a
+  `gather`, a `scatter` or a `custom_vjp`, which for now includes a read
+  into or out of one slot of a `HiddenGroupState`; a cut read is also made
+  through an ETP op; a kept read reaches a traced group; or a shared
+  equation is a `while` or has effects), the graph keeps the previous signal
+  and records `HIDDEN_NEW_READ_DOUBLE_COUNT` (ERROR, also warned).
+  `HiddenPerturbation` declares the outcome: `new_read_cuts`,
+  `new_read_conflicts` and `new_read_exact`. `new_read_exact` is `True` iff
+  the reads were planned and nothing conflicts, and it means only that no
+  in-step read of a new hidden value is double counted in the single-step
+  learning signal; it does not say the single-step gradient is exact.
+  Multi-step VJPs build no perturbation and are unchanged.
+- **No more `Jaxpr is missing a DebugInfo` warnings (#197).** Since 0.2.7,
+  every `braintrace.compile` and `etrace_grad` emitted jax's
+  `DeprecationWarning: core.Jaxpr is missing a DebugInfo object`, once per
+  equation the output-bypass rewrite inspected: about 6.5k per run in a
+  downstream test suite, and 5265 over the oracle models under five
+  algorithms. `output_bypass._is_blocking` wrapped each equation in a
+  `Jaxpr` built without `debug_info` to look for a `while` inside it; it now
+  walks the equation directly, with the same result. The test suite turns
+  this warning into an error, so a new jaxpr built without a `DebugInfo`
+  fails it.
+- **A weight whose online gradient is zero is reported (#199).** When the loss
+  depends on a weight only in later steps, through the old value of a state the
+  online algorithm does not trace, the online gradient is exactly zero while
+  BPTT's is not, and nothing said so. Such a state is a delay line in a
+  `ShortTermState` (every algorithm), or, for a single-step VJP without
+  coupling, a hidden state that leaves the weight's hidden group. Each VJP
+  algorithm now records the new `ONLINE_GRADIENT_ZERO` at compile time (INFO,
+  assuming the loss reads only the model outputs). At the first gradient
+  computation it re-checks the record against the outputs and states the loss
+  reads, and warns if the zero holds; it knows these from symbolic-zero
+  cotangents. Under a multi-step VJP given one step, that record is INFO (zero
+  within that call only). The record names the weight and the states
+  (`through`), and lists only fixes that give the algorithm in use a non-zero
+  gradient. A single-step algorithm's credit of an old hidden value along the
+  output bypass (a readout taken before the update) counts; `stop_gradient`,
+  zero-derivative primitives and integer or boolean values carry no credit, and
+  `jit`/`remat` calls are followed. A weight whose own influence also reaches
+  the loss along a credited path gets `ONLINE_GRADIENT_PARTIAL` (INFO): its
+  gradient omits the line's credit, which can bias it. The analysis is linear
+  in the step's equations. `docs/apis/concepts.rst` explains the credit model.
+  Known gap: a ring written and then read back in the same step is not
+  detected (#216).
+- **SnAp-n keeps its position pattern through a rolled loop (#210).** The
+  position analysis treated any `scan` or `while` on the hidden path as
+  possibly relabelling or coupling positions, and widened SnAp-n to all
+  positions (`SNAP_PATTERN_CONSERVATIVE`). Since #201/#203 a weight-free
+  substep scan stays rolled beyond its unroll limit, so every substepped
+  neuron paid within-group RTRL for SnAp-n: on the #201 two-state neuron,
+  `K` was the number of positions instead of 1. The analysis now follows the
+  hidden path into the loop body and classifies each body equation with the
+  same rule as a top-level one, over the equations that feed the loop's
+  used outputs, with reachability and liveness closed over the iterations.
+  A body that passes gives the loop the pattern of the same loop unrolled,
+  or a superset of it where what is reached or live differs between
+  iterations (the body is held to the rules for all iterations at once).
+  On the 14 model comparisons that keep a rolled loop (substepped neurons
+  with and without a sparse ring recurrence, and `while_settle_rnn`, at
+  `n = 2, 3`), rolled `K` equals unrolled `K`. On the 12 substepped ones
+  (the `while` model is rolled under both policies), SnAp-n gradients agree
+  to 1e-12 in float64; on rolled ring models they move by about 1 % from
+  before, to the unrolled ones. The loop stays conservative, with a reason
+  naming the case, when a position-mixing equation sits in a body that runs
+  more than once (it transfers a power of its pattern, as two mixing
+  equations do unrolled), when hidden-derived values are scanned as `xs` or
+  stacked as `ys` on the hidden path (their leading axis counts
+  iterations), and when a `while` trip count reads the hidden state (the
+  number of iterations is not fixed). A spiking neuron got all positions
+  until #219 (below).
+- **SnAp-n keeps a spiking neuron's position pattern (#219).** braintools'
+  surrogate spike (`braintools.surrogate.*`, the primitive
+  `heaviside_surrogate_gradient`) is elementwise, but it was not on the
+  position analysis's allow-list. So every spiking neuron got all positions
+  (`K = P`, `SNAP_PATTERN_CONSERVATIVE`), with or without a substep loop.
+  It is now allow-listed by name, and the usual check that its operands
+  have the group's position layout still applies. Every braintools
+  surrogate's spike traces to this one primitive, plus elementwise
+  arithmetic; a few compute their derivative with `jnp.where`, whose `jit`
+  wrapper the compiler inlines. A feedforward spiking neuron now gets
+  `K = 1` for every braintools surrogate, rolled or unrolled, and its SnAp-n
+  gradients equal BPTT (float64, 1e-12). With a sparse ring recurrence of
+  its spikes, it gets the ring's `K` and rolled gradients equal unrolled
+  ones (float64, 1e-12). A brainspike `aeif_cond_alpha` neuron (RK4,
+  `k = 16` or `k = 1`) under `Online` and `SnAp(n=2)` goes from `K = P = 6`
+  to `K = 1`. A dense recurrent layer keeps `K = P`, which is its pattern at
+  `n >= 2`. The SNN oracle layers concatenate the input with the spikes
+  before their dense weight, so the `concatenate` keeps them conservative,
+  at the same `K`. A test pins the primitive's name, so an upstream rename
+  fails loudly instead of widening spiking neurons again.
+- **A `dot_general` over a `HiddenGroupState`'s state axis stays in the
+  hidden-to-hidden transition (#213).** In the default ("without recurrence")
+  grouping mode, every `dot_general` that read a hidden-derived value was
+  excluded from the transition as a recurrent weight. So `I @ c`, which only
+  sums the K channels of an `(n, K)` group state, split the hidden group, and
+  e-prop and D-RTRL returned different gradients than the same model written
+  with `jnp.sum(I, axis=-1)`, with no diagnostic. The compiler now proves
+  which axes of a hidden-derived operand hold its positions, following
+  elementwise equations, `concatenate`, `transpose` and `broadcast_in_dim`.
+  It keeps a `dot_general` that provably contracts no position axis,
+  including `einsum('nk,nk->n', I, I)`. A dot that contracts an axis holding
+  positions (`h @ W_rec`, `concatenate([x, h]) @ W`) is excluded quietly, as
+  before. A dot that cannot be decided (after a `reshape`, `slice`, `gather`,
+  ...) is also excluded as before, and now emits the new
+  `RECURRENT_MIXING_ASSUMED` warning.
+- **Float32 hidden states work under `jax_enable_x64` (#202).** With x64
+  enabled, a model whose `HiddenState`s are float32 failed in its first
+  online step. The hidden-to-hidden Jacobian was extracted against a one-hot
+  basis built in the default float dtype, float64 under x64. The reverse-mode
+  path then raised `ValueError: unexpected JAX type ... for argument to VJP
+  function`, and the forward-mode path (a transition with an opaque `while`)
+  raised a `jax.jvp` dtype mismatch. `jacrev_last_dim` and `jacfwd_last_dim`
+  now build the basis in the hidden state's dtype. D-RTRL on float32 states
+  under x64 matches BPTT and gives the same gradient as without x64.
+- **An ETP op can drive one component of a `HiddenGroupState` (#206).** A
+  `HiddenGroupState` holds `(*varshape, num_state)`. Examples are an ALIF
+  `(V, a)` per neuron, or K receptor channels in one `(n, K)` array. An ETP
+  output of the `varshape` that drives one component, such as the input
+  current into `V`, lost its relation: the compiler's shape filter compared
+  it with the full value shape. For `num_state >= 2` the model then failed
+  to compile with "No trainable weights are routed through ETP ops". The
+  filter now also accepts the `varshape` for a `HiddenGroupState`, and a true
+  mismatch is still removed with the same warning. D-RTRL and e-prop
+  gradients of such a model equal those of the same model written with one
+  `HiddenState` per component. D-RTRL also matches BPTT on these
+  position-diagonal cells.
+- **A neuron with several hidden states integrated in a substep loop compiles
+  at any number of substeps (#201).** A weight-free `lax.scan` (or a
+  top-level `while_loop`) that reads and writes several `HiddenState`s, such
+  as a two-state neuron integrated in `k` Euler or RK4 substeps, raised
+  `ValueError: Currently, we only support one hidden state in a single
+  equation` once `k` exceeded `scan_unroll_limit` (16). Such a scan holds no
+  relation, so structured descent ignores it and it stays one opaque
+  equation. The hidden-group pass now lets an equation that reads several
+  hidden states join each of their tracers, as it already did for values
+  derived from several hidden states. The states then form one group whose
+  transition contains the loop, and its Jacobians are taken through the
+  rolled loop (reverse mode, or forward mode if it contains a `while`). The
+  same rule makes `V - w`, an equation reading two hidden states directly,
+  compile. Two states that cannot share a group (a different varshape or
+  recurrence layer) still raise when one equation reads both, now with a
+  message that names them and the fix, since the gradient would otherwise be
+  wrong. The connection is per equation, so independent carries of one
+  loop merge into one group; their cross Jacobian blocks are zero, and the
+  gradients are unchanged. Per-carry reachability inside the loop would keep
+  them apart; it is a possible follow-up.
+- **A hidden-state coupling that the grouping drops is reported (#201).**
+  When a hidden state's update reads a value derived from another hidden
+  state that cannot share its group, the hidden-to-hidden Jacobian term
+  between them is dropped and online gradients deviate from BPTT. Examples
+  are a different shape (a shared `g` of shape `(1,)` whose update reads
+  `mean(V)` of a `V` of shape `(n,)`) or a different recurrence layer. On the
+  test model, D-RTRL is 2.9 % off. This used to happen silently; it now
+  compiles with a `HIDDEN_COUPLING_DROPPED` warning.
+- **A plain parameter read inside a substep loop compiles at any number of
+  substeps (#209).** A trainable `ParamState` that is not an ETP weight, such
+  as a time constant `tau` read by plain ops inside a weight-free substep
+  `lax.scan`, compiled for `k <= 16` substeps and raised for `k >= 17`.
+  Structured descent tried the scan because it consumed a weight, and
+  rejected the ETP relation outside it; with `scan_descent='off'` the opaque
+  scan rejected the weight. A scan is now ETP-relevant only if its body
+  holds an ETP primitive. A weight that any other scan reads is a plain use,
+  as at top level, and the scan follows the hidden-only rule (unrolled up to
+  its limit, rolled beyond it). Gradients equal the unrolled ones: like any
+  plain parameter, `tau` gets no online credit through the hidden states.
+  Where such a scan stays opaque, a `SCAN_PLAIN_WEIGHT` warning names the
+  weights. To train them online, apply an ETP op such as
+  `braintrace.element_wise` outside the scan and let the scan read its
+  result; D-RTRL then matches BPTT for `tau` at any `k`. An ETP op applied
+  after the scan credits only that later use, and one inside the body still
+  needs structured descent (#211, below).
+- **An ETP relation outside a descended substep scan is folded into it
+  (#211).** An ETP primitive inside a substep `lax.scan`, such as
+  `braintrace.element_wise(tau)`, makes the scan descended beyond
+  `scan_unroll_limit` (16). An ETP relation outside the scan whose output
+  the scan reads, such as the input projection `I = braintrace.matmul(x, W)`,
+  then raised `NotImplementedError`, with a `scan_descent='off'` hint that
+  did not help. When the scan reads a loop constant computed from the
+  relation's output alone (the output itself, `2.0 * jnp.tanh(I)`, ...),
+  that constant is the same in every substep. The relation's `y -> hidden`
+  map now runs through the body, and its trace is folded with the body's
+  relations in each substep, with `x` read once per step. The scan gets no
+  new input. D-RTRL and e-prop gradients for `W` and `tau` equal the
+  unrolled path's and those of the same model with the projection inside
+  the body (f64, 1e-12). Multi-step D-RTRL in chunks of two steps, which
+  goes through the trace at every chunk boundary, matches BPTT (f64,
+  1e-12). A `SCAN_DESCENT_RELATION_LIFTED` record (INFO) names the weight
+  and the states, and a lifted relation reports a partial path as one in
+  the body does. A relation that also drives states outside the scan keeps
+  that part flat. The issue model compiles in 74–83 ms at `k = 17…256`
+  (graph and first call, CPU), the same as with the projection in the
+  body; unrolled at `k = 16` it takes 669 ms. The scan reading the output
+  combined with another outer value, in several operands, or as a scanned
+  or carried value still raises, now with a message that names how the
+  scan reads it and drops the `scan_descent='off'` hint.
+- **Structured scan descent refuses a scan whose credit its fold cannot
+  follow.** Descent folds the eligibility trace over the scan's hidden
+  carries only. Credit that reaches a hidden carry another way was dropped
+  silently, with gradients up to 90 % off the unrolled path:
+  - a carried value that is not a hidden state, such as a local
+    accumulator, a filtered copy of a state, or a state clipped after the
+    scan, when it depends on a hidden carry, an ETP output or the loop
+    constant of a lifted relation;
+  - a constant or scanned input computed from the step's hidden state
+    before the scan, including a state that an earlier scan carries out
+    in the same step (chained scans).
+
+  Such a scan now raises `NotImplementedError` naming the value, its
+  position and the hidden states it reaches, with the remedies: carry the
+  value as a hidden state of the scan, or unroll the scan. No derivative
+  flows through a comparison's boolean, an integer, a `stop_gradient` or a
+  recurrent ETP projection, so a value reached only through them is
+  accepted (such as a refractory timer or a float spike count set by a
+  threshold test on a state), as is a carried value that depends on none
+  of them (a substep clock). The check is linear in the size of the scan
+  body. The
+  `SCAN_DESCENT_NO_RELATIONS` warning no longer says a weight "will NOT
+  participate" when only its plain use inside the scan gets no credit, and
+  a carried state of another shape that the lifted constant does not reach
+  is no longer reported as a shape mismatch.
+- **An algorithm that refuses a descended scan names remedies that work
+  (#226).** `pp_prop`, `ES_D_RTRL`, `UORO`, `OSTLFeedforward` and the
+  random-projection engine refuse a scan whose body holds an ETP operation
+  beyond `scan_unroll_limit`. So do `OSTLRecurrent` and `SnAp` under their
+  default recurrence scopes. Their messages suggested
+  `ControlFlowPolicy(scan_descent='off')`, under which the opaque scan
+  rejects the weight inside it. They now give the scan's length and suggest
+  `ControlFlowPolicy(scan_unroll_limit=L)` with that length (the longest
+  descended scan), and the general refusal names `D_RTRL` and `EProp`,
+  which run the descended scan. The `SCAN_DESCENT_SKIPPED` warning, for a
+  carry initialised from a transformed value, made the same suggestion,
+  under which the scan is refused just as when descent is skipped; it now
+  suggests unrolling too.
+- **A multi-leaf `ParamState` read inside a descended scan body gets its
+  leaves right (#225).** The body reads the leaves it uses as scan
+  constants, in the order of first use, and numbered them in that order
+  rather than in the `ParamState`'s leaf order (`jax.tree.leaves`, dict keys
+  sorted). The online gradient of each leaf then went to another leaf. A
+  `braintrace.nn.Linear` with a bias called in the body failed with a custom
+  VJP type error, because `weight` got the bias's position. Leaves of equal
+  shape were silently swapped: for gains `{'a', 'b'}` read `b` first, D-RTRL
+  was 158 % off the unrolled scan for `a` and 84 % for `b`. One leaf read
+  alone got position 0. Each body constant now keeps the leaf position of
+  the `ParamState` leaf it stands for. D-RTRL and e-prop then equal the
+  unrolled scan (f64, 1e-12), for a `Linear` with a bias (masked or not),
+  leaves read in any order, a leaf read alone, a leaf read twice and a leaf
+  read through a `weight_fn`.
+- **An ETP output that reaches its hidden state only by broadcasting gets
+  an eligibility trace of fixed shape (#224).** Such an output is an
+  unbatched input projection driving batched states, `(4,)` into `(2, 4)`,
+  or a batch of one, `(1, 4)` into `(2, 4)`. A primitive's `init_drtrl`
+  rule sizes the trace from the operation's input and output only, so the
+  trace was allocated without the axes the broadcast adds, and the first
+  update added them. A loop over the steps (`for_loop`, `scan`) then
+  failed with a carry type error, multi-step D-RTRL failed with an einsum
+  error for a batch of one, and a descended scan failed with a scan carry
+  type error. Such a trace is now allocated at the shape of the term its
+  update adds, which `jax.eval_shape` computes when the trace is
+  allocated; a trace the rule already sizes right is kept as it is. An
+  output that reaches its state with its own shape skips that check, so
+  compile time is unchanged there. The trace therefore grows by the
+  broadcast axes from the start: its memory scales with the batch size, as
+  for a batched input. For dense, grouped and elementwise operations on the
+  fast solve (the default `fast_solve=True`, without a `weight_fn` or
+  `bias_fn`), a loop over the steps equals one call per step, multi-step
+  D-RTRL and e-prop in chunks of two steps equal BPTT, and a descended scan
+  equals the unrolled one (f64, 1e-12). With `fast_solve=False`, or a
+  `weight_fn` or `bias_fn`, the term of such an output cannot be computed,
+  and it raises the `ValueError` below when the trace is allocated. Where
+  one call per step already worked, the values are the same, bit for bit,
+  and every other trace keeps its shape.
+  The term of an einsum, embedding, LoRA or sparse operation, or of a
+  convolution with a batch of one, cannot be computed for an output that
+  reaches its state by broadcasting: such a model failed with a JAX shape
+  error at the first update, and now raises `ValueError` when the trace is
+  allocated, naming the operation, the weight and the shapes, with the JAX
+  error as its cause. A rule whose trace neither has the term's shape nor
+  grows to it by broadcasting raises `ValueError` as well, naming the
+  operation, the weight, the leaf and both shapes. An output that reaches
+  its state by broadcasting along an axis of the weight, such as a weight
+  of shape `(3, 1)` driving 4 units or an elementwise gain of shape `(1,)`
+  or `(1, 4)` scaling `(2, 4)` states, is not supported yet (#231). For a
+  dense, grouped, convolution or elementwise operation its trace lives in
+  the state's positions and the gradient solve does not reduce it to the
+  weight's shape: it failed with a custom VJP shape error at the first
+  gradient, flat or descended, and now raises `NotImplementedError` when
+  the trace is allocated, naming the operation, the weight, both shapes and
+  #231. For the other operations its term cannot be computed, as above.
+- **A weight read by several ETP operations gets the sum of their
+  gradients, each reduced over its own batch axes (#224).** The batch
+  reduction was chosen per weight, after the gradients were added. A weight
+  read by a batched and an unbatched operation, `matmul(x, W) +
+  matmul(x[0], W)` into `(2, 4)` states, failed with a custom VJP shape
+  error at the first gradient. With `fast_solve=False`, a weight read by a
+  batched operation into batched states and by an unbatched one into
+  unbatched states got the unbatched gradient once per batch row, without
+  an error (16 % off BPTT). With the default `fast_solve=True`, a weight
+  read by two unbatched operations into `(2, 4)` states and into `(4,)` or
+  `(1, 4)` states was 22 % off, and an elementwise gain of shape `(4,)`
+  scaling `(2, 4)` states and `(1, 4)` or `(4,)` states 9.8 % off (also with
+  `fast_solve=False`), without an error: the smaller gradient was broadcast
+  into the larger one before the reduction, so it counted once per batch
+  row. With `fast_solve=False`, a weight read by batched operations into
+  `(2, 4)` and into `(1, 4)` states was 15 % off. Multi-step D-RTRL and
+  e-prop now equal BPTT for all of these (f64, 1e-12), and the
+  random-projection engine reduces the same way. A weight read in one way
+  reduces as before, bit for bit.
+
+### Behavior changes
+
+- **A learner now refuses calls that ran before (#227, #241).** Each ran the
+  jaxpr traced for the example inputs on values of another kind, for some
+  models at least; some gave wrong results without an error:
+  - a Python bool where the example was a number (it ran as `1` or `0`),
+    and a Python float where the example was a Python int;
+  - an array of another dtype category: an int or a bool array for a float
+    example, a float array for an int one, an int array for a bool one, a
+    complex array for a real one, and an unsigned int for a signed one or
+    the reverse;
+  - a dtype wider than the example's, which the learner would have to
+    narrow, such as `float32` for a `float16` example or `int32` for an
+    `int8` one, and `float16` and `bfloat16` for each other. These dtype
+    cases ran when the model cast its input;
+  - a `Quantity` with a unit for a plain array, a plain array for a
+    `Quantity` with a unit, and a `Quantity` in another unit, which ran at
+    the wrong scale (#241);
+  - an `OrderedDict` for a `dict`, or the reverse. A dict flattens in sorted
+    key order and an `OrderedDict` in insertion order, so when the orders
+    differed the leaves were swapped without an error. Other differences in
+    node type, such as a namedtuple for a tuple, are refused as well.
+- **Single-step gradients change on graphs with a cut read (#239).** They are
+  now exact where they double counted (see Fixes); a graph without such a
+  read compiles to the same perturbed jaxpr as before.
+- **`dL/dp` of a `HiddenPerturbation` is the partial derivative** with the
+  cut reads (`new_read_cuts`) held fixed, on graphs compiled with their
+  relations. `add_hidden_perturbation_in_module`, which has no relations,
+  cuts nothing and keeps the total derivative (`new_read_exact` is `False`
+  there).
+- **`ThreeFactor`:** a modulator standing in for `dL/dh` must be that
+  partial derivative to recover `symmetric` on a graph with cut reads.
+- **A graph whose in-step reads cannot be cut warns (#239).** The
+  `HIDDEN_NEW_READ_DOUBLE_COUNT` record is also issued as a `UserWarning`
+  (`... these reads cannot be separated ...`) when the graph compiles, so a
+  test run with `-W error` fails on such a graph. `vjp_method='multi-step'`
+  builds no perturbation and does not warn.
+- **`HiddenPerturbation` has three new trailing fields (#239):**
+  `new_read_cuts`, `new_read_conflicts` and `new_read_exact`. Its `len()`
+  grows from 8 to 11, so positional unpacking of all its fields changes;
+  the defaults (`()`, `()`, `False`) keep construction by keyword working.
+  `HiddenGroup` gains a `carried_vars()` method.
+- **`add_hidden_perturbation_from_minfo` takes `new_read_policy` (#239),**
+  a keyword with default `None`, which plans no cut and keeps the total
+  derivative, as before.
+
+### Features
+
+- **`ControlFlowPolicy.hidden_scan_unroll_limit` (#201).** A *hidden-only*
+  scan reads or writes hidden states, and its body has no ETP primitive (a
+  weight it reads is a plain use, #209) and no
+  `dot_general`/`conv_general_dilated`. With the default, `None`, it is
+  unrolled up to `scan_unroll_limit`, as before. An
+  integer tightens its limit to `min(scan_unroll_limit,
+  hidden_scan_unroll_limit)`. A hidden-only scan beyond its limit stays
+  rolled, and its program size no longer depends on the number of
+  substeps. explain() reports it as `SCAN_UNROLL_SKIPPED` (INFO,
+  `context['rolled']`) followed by `CONTROL_FLOW_OPAQUE_FWD`, instead of
+  `SCAN_UNROLLED`. The option has no effect under `while_hidden='error'`.
+
+  On an adaptive-exponential neuron with 8 hidden states and 15 RK4
+  substeps under e-prop (6 neurons, 60 steps per call), `1` gives 2,959
+  StableHLO ops against 19,745 unrolled. Which one runs faster depends on
+  the backend:
+  - on a GPU (RTX 3090), the first call takes 3.5 s instead of 28 s, but a
+    call runs in 55-72 ms instead of 6 ms (about +1 ms per step);
+  - on a CPU (i7-14700KF), the first call takes 1.5-3 s instead of 40-55 s,
+    and a call runs in 4-8 ms instead of 18-35 s.
+
+  For CPU workloads, `hidden_scan_unroll_limit=1` is recommended. Passing
+  `unroll=3` to the model's own `lax.scan` interpolates on a GPU (5,413 ops,
+  6 s first call, 42 ms per call).
+
+  Rolled and unrolled gradients agree to rounding (~1e-15 in float64),
+  with one exception: a step output that reads a scan output that is not a
+  hidden state (the stacked per-substep `ys`, or a non-hidden carry such as
+  the last substep's `tanh(V)`). A rolled scan credits every such output
+  through the #185 output bypass, where unrolling aliases the last one to
+  the hidden state. D-RTRL is unaffected, and so are EProp and
+  OSTLRecurrent on cells where they are exact.
+  `pp_prop`/ES-D-RTRL and `OSTLFeedforward` move: by 9 % and 74 % on a carry
+  readout of the test model, and by 2 % and 14 % on a `ys` readout. Neither
+  path is closer to BPTT in general. explain() reports such a scan with a
+  `SCAN_ROLLED_OUTPUT_READ` INFO. SnAp-n gets the unrolled position
+  pattern rolled, or a superset of it (#210).
+
+### Internal
+
+- **The silent in-step preconditions are tracked tests (#233-#239).** The probe
+  models of the 2026-10-31 architecture study live in
+  `braintrace/_testing/precondition_models.py`, and `TestPreconditions` in
+  `braintrace/_compile_test.py` checks them end to end through
+  `braintrace.compile` (D-RTRL, single-step, float64, one step per call
+  against BPTT). Each case must give the BPTT gradient, or be refused loudly:
+  an ERROR-level record or a raise. For #233 the Jacobian must be the true
+  per-position block; for #238 an online-credit record must name the weight.
+  The 20 violating cases are strict xfails today, and their 8 controls pass.
+  Two test-only tools support the refinement stages:
+  - `braintrace/_testing/graph_hash.py`, a pytest plugin, fingerprints every
+    compiled graph per test. It covers the transition jaxprs, diagonality, the
+    SnAp pattern, the perturbation and the diagnostics, plus the trace shapes
+    and the run-time records, and it compares two runs.
+  - `braintrace/_testing/census.py`, a pytest plugin, measures how often a
+    suite breaks a precondition (#233, #234, #235, #236, #239).
+
+  Test-only; no runtime behaviour is altered.
+
 ## Version 0.2.8
 
 A packaging release. braintrace now depends on `brainpy>=2.9.0`, which ships

@@ -52,12 +52,27 @@ which condition failed otherwise:
 
 1. Exactly one position-mixing equation is reachable from the hidden invars.
 2. Every *other* equation reachable from the hidden invars is elementwise and
-   position-preserving -- no reshape, transpose, reduction, gather, control
-   flow or call-like equation. A single ``dot`` inside a length-``L`` scan
-   transfers :math:`A^L`, not :math:`A`; a reshape between the mixing equation
-   and the hidden state relabels the axes an axis-indexed pattern is attached
-   to; a reduction couples every position without being a mixing primitive at
-   all.
+   position-preserving -- no reshape, transpose, reduction, gather, ``cond``
+   or call-like equation. A reshape between the mixing equation and the
+   hidden state relabels the axes an axis-indexed pattern is attached to; a
+   reduction couples every position without being a mixing primitive at all.
+   A ``scan`` or ``while`` on the hidden path is followed into its body, which
+   is held to the same two rules wherever the hidden path runs through it
+   (issue #210): a loop whose body passes this check composes a
+   position-diagonal step any number of times, so it is position-diagonal as a
+   whole, as the same loop unrolled. The rolled pattern is the unrolled one,
+   or a superset of it where what is reached or live differs between
+   iterations: the body is held to the rules for every iteration at once, so
+   an equation reached only in the last iteration (or live only in the first)
+   counts as on the hidden path in all of them. A mixing equation inside a
+   loop that runs more than once applies once per iteration and transfers a
+   power of its pattern (a single ``dot`` inside a length-``L`` scan transfers
+   :math:`A^L`, not :math:`A`), so it is refused, as two mixing equations are
+   in the unrolled loop. So are hidden-derived values scanned over as ``xs``
+   or stacked as ``ys`` on the hidden path (their leading axis counts
+   iterations, not positions), and a ``while`` whose trip count reads the
+   hidden state (the number of iterations the pattern is taken over is then
+   not fixed).
 3. That equation's primitive registered a ``snap_adjacency`` rule, and the rule
    accepted the equation (see :data:`~braintrace._op.ETP_RULES_SNAP_ADJACENCY`).
 4. Its ``x`` and ``y`` both have exactly the group's ``varshape``, so the
@@ -67,11 +82,19 @@ which condition failed otherwise:
 from __future__ import annotations
 
 import itertools
-from typing import List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Any, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
-from braintrace._compatible_imports import Jaxpr, JaxprEqn, Literal, Var
+from braintrace._compatible_imports import (
+    Jaxpr,
+    JaxprEqn,
+    Literal,
+    Var,
+    is_scan_primitive,
+    is_while_primitive,
+    scan_num_consts_carry,
+)
 from braintrace._misc import NotSupportedError
 from braintrace._op import (
     get_snap_adjacency_rule,
@@ -80,13 +103,16 @@ from braintrace._op import (
     is_etp_enable_gradient_primitive,
     is_etp_primitive,
 )
+from .jaxpr_graph import _RECURRENT_WEIGHT_MIXING_PRIMITIVES
 
 __all__ = [
+    'CALL_PRIMITIVES',
     'AxisAdjacency',
     'SnapPattern',
     'analyze_position_adjacency',
     'build_snap_pattern',
     'close_adjacency',
+    'eqn_preserves_positions',
     'flat_adjacency',
 ]
 
@@ -127,6 +153,11 @@ _POSITION_PRESERVING_PRIMITIVES = frozenset({
     'is_finite',
     # structural no-ops
     'convert_element_type', 'stop_gradient', 'copy', 'real', 'imag', 'conj',
+    # spiking: braintools' surrogate spike (#219). ``bind(x, dx)`` returns
+    # ``H(x)``, the step of ``x`` at each position, and its JVP is
+    # ``dx * tx``; ``dx`` (the surrogate derivative at ``x``) has ``x``'s
+    # shape, so the shape check below applies to both operands as usual.
+    'heaviside_surrogate_gradient',
 })
 
 
@@ -225,8 +256,6 @@ def _is_mixing(eqn: JaxprEqn) -> bool:
     ...) plus the raw mixing primitives. ``etp_elemwise`` is gradient-enabled
     and elementwise, so it is *not* mixing.
     """
-    from .hidden_group import _RECURRENT_WEIGHT_MIXING_PRIMITIVES
-
     if eqn.primitive.name in _RECURRENT_WEIGHT_MIXING_PRIMITIVES:
         return True
     return (
@@ -255,6 +284,128 @@ def _is_position_preserving(eqn: JaxprEqn, varshape: Tuple[int, ...]) -> bool:
             continue  # a scalar operand broadcasts to every position alike
         if len(shape) < rank or shape[:rank] != varshape:
             return False
+    return True
+
+
+#: Call-like primitives whose body jaxpr takes the equation's inputs position
+#: for position (``call_jaxpr`` or ``jaxpr`` param). ``jit``/``pjit`` calls are
+#: usually inlined before the analyses run (``jaxpr_graph``); the
+#: custom-derivative calls and ``checkpoint``/``remat`` are not, nor is a ``jit``
+#: nested inside one of them. ``eval_jaxpr`` is the name of ``closed_call`` in
+#: current JAX.
+CALL_PRIMITIVES = frozenset({
+    'jit', 'pjit', 'closed_call', 'eval_jaxpr', 'core_call', 'remat', 'remat2', 'checkpoint',
+    'custom_jvp_call', 'custom_vjp_call',
+})
+
+
+def _leading(var: Union[Var, Literal], varshape: Tuple[int, ...]) -> bool:
+    """Whether *var* is a scalar or carries ``varshape`` as its leading axes."""
+    shape = tuple(getattr(getattr(var, 'aval', None), 'shape', ()))
+    return shape == () or (len(shape) >= len(varshape) and shape[:len(varshape)] == varshape)
+
+
+def _call_body(eqn: JaxprEqn) -> Optional[Jaxpr]:
+    """The body of a call-like equation, when its inputs are the equation's."""
+    bodies = [p for p in (eqn.params.get('call_jaxpr'), eqn.params.get('jaxpr')) if p is not None]
+    if len(bodies) != 1:
+        return None
+    body = getattr(bodies[0], 'jaxpr', bodies[0])
+    if not isinstance(body, Jaxpr) or len(body.invars) != len(eqn.invars):
+        return None
+    return body
+
+
+def _body_preserves_positions(body: Jaxpr, seeds: Sequence[Var], varshape: Tuple[int, ...]) -> bool:
+    """Whether every equation of *body* that reads a value forward-reachable
+    from *seeds* is proven to keep positions (:func:`eqn_preserves_positions`)."""
+    reach = {v for v in seeds if isinstance(v, Var)}
+    for e in body.eqns:
+        hit = [i for i, v in enumerate(e.invars) if isinstance(v, Var) and v in reach]
+        if not hit:
+            continue
+        if not eqn_preserves_positions(e, varshape, hit):
+            return False
+        reach.update(v for v in e.outvars if isinstance(v, Var))
+    return True
+
+
+def _custom_jvp_rule_preserves_positions(
+    eqn: JaxprEqn, varshape: Tuple[int, ...], path_positions: Sequence[int],
+) -> bool:
+    """Whether the JVP rule of a ``custom_jvp_call`` keeps positions in the
+    tangents of *path_positions*: the derivative a trace takes through the
+    call is the rule's, not the primal body's.
+
+    The rule is traced the way JAX's own ``jvp`` of the call traces it, with
+    every tangent instantiated; its jaxpr reads ``[*primals, *tangents]``
+    (after any constants). A rule that cannot be traced is not proven.
+    """
+    num_consts = int(eqn.params.get('num_consts', 0))
+    if any(i < num_consts for i in path_positions):
+        return False  # a custom_jvp has no derivative in its constants
+    rule: Any = eqn.params.get('jvp_jaxpr_fun', eqn.params.get('jvp_jaxpr_thunk'))
+    if rule is None:
+        return False
+    num_args = len(eqn.invars) - num_consts
+    try:
+        call = getattr(rule, 'call_wrapped', rule)
+        traced = call(*([False] * num_args))[0]
+    except Exception:  # noqa: BLE001 -- an untraceable rule proves nothing
+        return False
+    traced = getattr(traced, 'jaxpr', traced)
+    if not isinstance(traced, Jaxpr):
+        return False
+    inputs = [*traced.constvars, *traced.invars]
+    if len(inputs) < 2 * num_args:
+        return False
+    tangents = inputs[len(inputs) - num_args:]
+    return _body_preserves_positions(traced, [tangents[i - num_consts] for i in path_positions], varshape)
+
+
+def eqn_preserves_positions(eqn: JaxprEqn, varshape: Tuple[int, ...], path_positions: Sequence[int]) -> bool:
+    """Whether *eqn* is proven to keep positions on the operands at
+    *path_positions*, in value and in derivative.
+
+    The in-step read cuts of the hidden perturbation (issue #239) ask this of
+    every equation on a read. An allow-list, as :func:`_is_position_preserving`
+    (whose rule an ordinary equation must meet): a position-mixing equation
+    that is not a ``dot_general`` -- a ``rev``, a cumulative sum, a reduction
+    broadcast back, a ``gather`` -- keeps the shape, so only a proof counts.
+    A call-like equation (:data:`CALL_PRIMITIVES`) is proven when its path
+    operands carry ``varshape`` as their leading axes and every equation its
+    body applies to them is proven in turn (so the outputs they reach keep
+    that shape); a ``custom_jvp_call``
+    must also have a JVP rule that is proven on the path tangents. A
+    ``custom_vjp_call`` is never proven: its derivative is a Python function.
+    Control flow (``scan``, ``while``, ``cond``) is not proven either.
+
+    Parameters
+    ----------
+    eqn : JaxprEqn
+        The equation.
+    varshape : tuple of int
+        The hidden group's position layout.
+    path_positions : sequence of int
+        The positions in ``eqn.invars`` of the operands on the path.
+
+    Returns
+    -------
+    bool
+        ``True`` iff proven.
+    """
+    name = eqn.primitive.name
+    if name not in CALL_PRIMITIVES:
+        return _is_position_preserving(eqn, varshape)
+    if name == 'custom_vjp_call':
+        return False
+    if not all(_leading(eqn.invars[i], varshape) for i in path_positions):
+        return False
+    body = _call_body(eqn)
+    if body is None or not _body_preserves_positions(body, [body.invars[i] for i in path_positions], varshape):
+        return False
+    if name == 'custom_jvp_call':
+        return _custom_jvp_rule_preserves_positions(eqn, varshape, path_positions)
     return True
 
 
@@ -332,49 +483,240 @@ def analyze_position_adjacency(
 
     seeds = list(transition_jaxpr.invars if hidden_invars is None else hidden_invars)
     reachable: Set[Var] = {v for v in seeds if isinstance(v, Var)}
-    mixing: List[JaxprEqn] = []
-    last: Optional[np.ndarray] = None
-
-    def _conservative(reason: str) -> AxisAdjacency:
+    used = _read_vars(transition_jaxpr.eqns, transition_jaxpr.outvars)
+    walk = _Walk(varshape)
+    reason = walk.run(transition_jaxpr.eqns, reachable, used)
+    if reason is not None:
         return AxisAdjacency(axes=_all_full(varshape), conservative=True, reason=reason)
-
-    for eqn in transition_jaxpr.eqns:
-        hits = [
-            j for j, v in enumerate(eqn.invars)
-            if isinstance(v, Var) and v in reachable
-        ]
-        if not hits:
-            continue
-        if _is_mixing(eqn):
-            mixing.append(eqn)
-            if len(mixing) > 1:
-                return _conservative(
-                    f"the transition applies more than one position-mixing equation "
-                    f"reachable from the hidden state "
-                    f"({', '.join(e.primitive.name for e in mixing)}); their composed "
-                    f"transfer is not the pattern of either one."
-                )
-            # Validate the mixing equation where it is found, so the reason names
-            # it rather than whatever incidental downstream equation trips next.
-            outcome = _mixing_axis_pattern(eqn, varshape, set(hits))
-            if isinstance(outcome, str):
-                return _conservative(outcome)
-            last = outcome
-        elif not _is_position_preserving(eqn, varshape):
-            return _conservative(
-                f"equation '{eqn.primitive.name}' on the hidden path is not an "
-                f"elementwise position-preserving operation, so it may relabel or "
-                f"couple positions in a way an axis-indexed pattern cannot express."
-            )
-        reachable.update(v for v in eqn.outvars if isinstance(v, Var))
-
-    if last is None:
+    if walk.last is None:
         # No cross-position coupling exists at all: every position evolves on its
         # own. Legitimate, and exactly what two_state_rnn-style models produce.
         return AxisAdjacency(axes=_all_identity(varshape), conservative=False, reason='')
     return AxisAdjacency(
-        axes=_axis_patterns(varshape, last), conservative=False, reason=''
+        axes=_axis_patterns(varshape, walk.last), conservative=False, reason=''
     )
+
+
+def _read_vars(eqns: Sequence[JaxprEqn], outvars: Sequence[Union[Var, Literal]]) -> Set[Var]:
+    """Every variable *eqns* read, plus the variables in *outvars*."""
+    read = {v for e in eqns for v in e.invars if isinstance(v, Var)}
+    read.update(v for v in outvars if isinstance(v, Var))
+    return read
+
+
+def _live_eqns(body: Jaxpr, roots: Set[Var]) -> Tuple[List[JaxprEqn], Set[Var]]:
+    """The body equations that contribute to *roots*, in order, and every
+    variable they read (with *roots*)."""
+    needed = set(roots)
+    live: List[JaxprEqn] = []
+    for eqn in reversed(body.eqns):
+        if any(isinstance(o, Var) and o in needed for o in eqn.outvars):
+            live.append(eqn)
+            needed.update(v for v in eqn.invars if isinstance(v, Var))
+    live.reverse()
+    return live, needed
+
+
+class _Walk:
+    """Forward walk of the hidden path through a transition, with one rule
+    for every equation it reaches, at top level or inside a loop body.
+
+    ``mixing`` lists the position-mixing equations reached, of which at most
+    one is allowed; ``last`` is its last-axis pattern.
+    """
+
+    def __init__(self, varshape: Tuple[int, ...], loop: Optional[str] = None):
+        self.varshape = varshape
+        #: the loop whose body this walk covers, when that body runs more than
+        #: once: a mixing equation there is refused, naming this loop even
+        #: when it sits in a body nested inside it that runs once
+        self.loop = loop
+        self.mixing: List[JaxprEqn] = []
+        self.last: Optional[np.ndarray] = None
+
+    def run(
+        self,
+        eqns: Sequence[JaxprEqn],
+        reachable: Set[Var],
+        used: Set[Var],
+        where: str = '',
+    ) -> Optional[str]:
+        """Walk *eqns* in order, growing *reachable*; a reason string when the
+        pattern cannot be derived, else ``None``.
+
+        *used* holds the variables read downstream of *eqns* (a loop's outputs
+        outside it are only on the hidden path when they are used); *where*
+        names the enclosing loop body in the reasons.
+        """
+        for eqn in eqns:
+            hits = [
+                j for j, v in enumerate(eqn.invars)
+                if isinstance(v, Var) and v in reachable
+            ]
+            if not hits:
+                continue
+            if is_scan_primitive(eqn):
+                outcome = self._scan(eqn, hits, used)
+            elif is_while_primitive(eqn):
+                outcome = self._while(eqn, hits, used)
+            elif _is_mixing(eqn) and self.loop is not None:
+                return (
+                    f"the position-mixing equation '{eqn.primitive.name}' sits inside a "
+                    f"'{self.loop}' body"
+                    f"{'' if self.loop == 'while' else ' that runs more than once'}: it "
+                    f"applies once per iteration, so the loop transfers a power of its "
+                    f"pattern, not the pattern."
+                )
+            elif _is_mixing(eqn):
+                self.mixing.append(eqn)
+                if len(self.mixing) > 1:
+                    return (
+                        f"the transition applies more than one position-mixing equation "
+                        f"reachable from the hidden state "
+                        f"({', '.join(e.primitive.name for e in self.mixing)}); their "
+                        f"composed transfer is not the pattern of either one."
+                    )
+                # Validate the mixing equation where it is found, so the reason
+                # names it rather than whatever incidental downstream equation
+                # trips next.
+                pattern = _mixing_axis_pattern(eqn, self.varshape, set(hits))
+                if isinstance(pattern, str):
+                    return pattern
+                self.last = pattern
+                outcome = [v for v in eqn.outvars if isinstance(v, Var)]
+            elif not _is_position_preserving(eqn, self.varshape):
+                return (
+                    f"equation '{eqn.primitive.name}' on the hidden path{where} is not "
+                    f"an elementwise position-preserving operation, so it may relabel or "
+                    f"couple positions in a way an axis-indexed pattern cannot express."
+                )
+            else:
+                outcome = [v for v in eqn.outvars if isinstance(v, Var)]
+            if isinstance(outcome, str):
+                return outcome
+            reachable.update(outcome)
+        return None
+
+    def _body(
+        self,
+        live: List[JaxprEqn],
+        needed: Set[Var],
+        seeds: Set[Var],
+        feedback: List[Tuple[Var, Var]],
+        once: bool,
+        loop: str,
+    ) -> Union[str, Set[Var]]:
+        """Walk the *live* equations of a loop body from *seeds*; the body
+        variables reached, or a reason string.
+
+        *feedback* pairs each carried output with the carried input it becomes
+        in the next iteration. A body that runs once (*once*) is walked as
+        straight-line code, sharing this walk's mixing count, as the unrolled
+        loop would be. Otherwise reachability is closed over the iterations (a
+        carried output reached in one iteration is a reached carried input in
+        the next), and a mixing equation reached is refused: it applies once
+        per iteration.
+        """
+        where = f" inside a '{loop}' body"
+        if once:
+            reached = set(seeds)
+            reason = self.run(live, reached, needed, where)
+            return reason if reason is not None else reached
+        while True:
+            reached = set(seeds)
+            reason = _Walk(self.varshape, loop).run(live, reached, needed, where)
+            if reason is not None:
+                return reason
+            fed = {inp for out, inp in feedback if isinstance(out, Var) and out in reached}
+            if fed <= seeds:
+                return reached
+            seeds = seeds | fed
+
+    def _scan(self, eqn: JaxprEqn, hits: Sequence[int], used: Set[Var]) -> Union[str, List[Var]]:
+        """The scan outputs on the hidden path, or a reason string."""
+        num_consts, num_carry = scan_num_consts_carry(eqn)
+        length = int(eqn.params['length'])
+        body = eqn.params['jaxpr'].jaxpr
+        n_in = num_consts + num_carry
+        carried = range(num_carry)
+        if length == 0:
+            # the body never runs: the carried outputs are the inits
+            return [eqn.outvars[c] for c in carried if num_consts + c in hits]
+        ys_used = [i for i in range(len(eqn.outvars) - num_carry)
+                   if eqn.outvars[num_carry + i] in used]
+        roots = {v for v in [body.outvars[c] for c in carried if eqn.outvars[c] in used]
+                 + [body.outvars[num_carry + i] for i in ys_used] if isinstance(v, Var)}
+        feedback = [(body.outvars[c], body.invars[num_consts + c]) for c in carried]
+        once = length == 1
+        live, needed = _live_eqns(body, roots if once else _closed_roots(body, roots, feedback))
+        if any(body.invars[j] in needed for j in hits if j >= n_in):
+            return (
+                "a 'scan' iterates over hidden-derived values as xs on the hidden "
+                "path: their leading axis counts iterations, not positions."
+            )
+        seeds = {body.invars[j] for j in hits if j < n_in}
+        reached = self._body(live, needed, seeds, feedback, once, 'scan')
+        if isinstance(reached, str):
+            return reached
+        if any(_in(body.outvars[num_carry + i], reached) for i in ys_used):
+            return (
+                "a 'scan' stacks hidden-derived values over its iterations as ys on "
+                "the hidden path: their leading axis counts iterations, not positions."
+            )
+        return [eqn.outvars[c] for c in carried if _in(body.outvars[c], reached)]
+
+    def _while(self, eqn: JaxprEqn, hits: Sequence[int], used: Set[Var]) -> Union[str, List[Var]]:
+        """The while outputs on the hidden path, or a reason string."""
+        cond_nconsts = eqn.params['cond_nconsts']
+        body_nconsts = eqn.params['body_nconsts']
+        body = eqn.params['body_jaxpr'].jaxpr
+        cond = eqn.params['cond_jaxpr'].jaxpr
+        num_carry = len(eqn.outvars)
+        trip = (
+            "the trip count of a 'while' reads the hidden state, so the number of "
+            "iterations the pattern is taken over is not fixed: the analysis keeps "
+            "every position."
+        )
+        if any(j < cond_nconsts for j in hits):
+            return trip
+        cond_reads = _read_vars(cond.eqns, cond.outvars)
+        cond_carry = [c for c in range(num_carry) if cond.invars[cond_nconsts + c] in cond_reads]
+        # the trip count is computed every iteration: what it reads is live
+        roots = {body.outvars[c] for c in range(num_carry)
+                 if (eqn.outvars[c] in used or c in cond_carry)
+                 and isinstance(body.outvars[c], Var)}
+        feedback = [(body.outvars[c], body.invars[body_nconsts + c]) for c in range(num_carry)]
+        live, needed = _live_eqns(body, _closed_roots(body, roots, feedback))
+        seeds = {body.invars[j - cond_nconsts] for j in hits if j >= cond_nconsts}
+        reached = self._body(live, needed, seeds, feedback, False, 'while')
+        if isinstance(reached, str):
+            return reached
+        # a carry reached in any iteration, or at the start, reaches the cond
+        # (a hit carry init is a seed, so its body invar is reached)
+        carry_reached = {c for c in range(num_carry)
+                         if body.invars[body_nconsts + c] in reached
+                         or _in(body.outvars[c], reached)}
+        if carry_reached & set(cond_carry):
+            return trip
+        # the loop may not run at all: a reached init is a reached output
+        return [eqn.outvars[c] for c in sorted(carry_reached)]
+
+
+def _in(atom: Union[Var, Literal], variables: Set[Var]) -> bool:
+    """Whether *atom* is one of *variables* (a literal never is)."""
+    return isinstance(atom, Var) and atom in variables
+
+
+def _closed_roots(body: Jaxpr, roots: Set[Var], feedback: List[Tuple[Var, Var]]) -> Set[Var]:
+    """The body outputs used in any iteration of a loop, given the *roots*
+    used after it: a carried input the body reads makes the carried output
+    feeding it used in the previous iteration."""
+    while True:
+        _, needed = _live_eqns(body, roots)
+        grown = {out for out, inp in feedback if inp in needed and isinstance(out, Var)}
+        if grown <= roots:
+            return roots
+        roots = roots | grown
 
 
 def _mixing_axis_pattern(

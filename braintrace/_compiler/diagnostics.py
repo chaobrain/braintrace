@@ -103,6 +103,17 @@ class DiagnosticKind(str, Enum):
     SCAN_UNROLLED = 'scan_unrolled'
     SCAN_UNROLL_SKIPPED = 'scan_unroll_skipped'
     RELATION_EXCLUDED_SLICED_WEIGHT = 'relation_excluded_sliced_weight'
+    # ``SCAN_ROLLED_OUTPUT_READ``: a hidden-only scan kept rolled (see
+    # ``ControlFlowPolicy.hidden_scan_unroll_limit``) has outputs that are not
+    # hidden states (stacked ys, non-hidden carries) and are read downstream;
+    # trace-factorized algorithms can then differ from the unrolled scan
+    # (INFO).
+    SCAN_ROLLED_OUTPUT_READ = 'scan_rolled_output_read'
+    # ``SCAN_PLAIN_WEIGHT``: a scan kept opaque reads weight states through
+    # plain ops only (its body holds no ETP primitive) and updates hidden
+    # states; like any plain parameter, the weights get no online credit
+    # through those hidden states (WARNING, issue #209).
+    SCAN_PLAIN_WEIGHT = 'scan_plain_weight'
 
     # Structured scan descent (Phase 4; see _compiler/scan_descent.py)
     #
@@ -119,6 +130,10 @@ class DiagnosticKind(str, Enum):
     SCAN_DESCENT_APPLIED = 'scan_descent_applied'
     SCAN_DESCENT_SKIPPED = 'scan_descent_skipped'
     SCAN_DESCENT_NO_RELATIONS = 'scan_descent_no_relations'
+    # ``SCAN_DESCENT_RELATION_LIFTED``: an ETP relation outside a descended
+    # scan, whose output the scan reads as a loop constant, joins the scan's
+    # per-substep trace fold (issue #211; INFO). Context: ``hidden_paths``.
+    SCAN_DESCENT_RELATION_LIFTED = 'scan_descent_relation_lifted'
 
     # Opaque control flow touching weights / hidden states (Phase 3)
     #
@@ -126,16 +141,25 @@ class DiagnosticKind(str, Enum):
     # equation — always an ERROR (a data-dependent trip count admits no fixed
     # per-iteration hoisting, so the weight cannot participate in online
     # learning).
-    # ``CONTROL_FLOW_OPAQUE_FWD``: a weight-free opaque ``scan``/``while``/
-    # ``cond`` produces a hidden state and is kept as an opaque forward node
-    # (INFO; see ``ControlFlowPolicy.while_hidden``).
+    # ``CONTROL_FLOW_OPAQUE_FWD``: an opaque weight-free ``while``/``cond``,
+    # or a ``scan`` without an ETP primitive, produces a hidden state and is
+    # kept as an opaque forward node (INFO; see
+    # ``ControlFlowPolicy.while_hidden``).
     # ``CONTROL_FLOW_RECURRENT_MIXING``: an opaque control-flow body applies a
     # recurrent weight-mixing primitive to the carried hidden state, so the
     # equation is excluded from the hidden-to-hidden transition in the default
     # ("without recurrence") grouping mode (WARNING).
+    # ``RECURRENT_MIXING_ASSUMED``: a ``dot_general`` reads a hidden-derived
+    # value whose position layout could not be proven, so it may couple
+    # positions; it is excluded from the hidden-to-hidden transition in the
+    # default ("without recurrence") grouping mode, like a recurrent weight
+    # (WARNING; #213). A dot that provably contracts only non-position axes
+    # stays in the transition, and one that provably contracts a position axis
+    # (``h @ W_rec``) is excluded without a record.
     WEIGHT_IN_WHILE = 'weight_in_while'
     CONTROL_FLOW_OPAQUE_FWD = 'control_flow_opaque_fwd'
     CONTROL_FLOW_RECURRENT_MIXING = 'control_flow_recurrent_mixing'
+    RECURRENT_MIXING_ASSUMED = 'recurrent_mixing_assumed'
 
     # Same-step bypass gradients (see _compiler/output_bypass.py)
     #
@@ -147,6 +171,39 @@ class DiagnosticKind(str, Enum):
     # gradient is zero (WARNING).
     OUTPUT_BYPASSES_HIDDEN = 'output_bypasses_hidden'
     OUTPUT_BYPASS_DROPPED = 'output_bypass_dropped'
+
+    # Credit an online algorithm cannot carry (see _compiler/online_credit.py;
+    # emitted by the VJP algorithms, which know their credit model; #199)
+    #
+    # ``ONLINE_GRADIENT_ZERO``: the loss depends on a weight only in later
+    # steps, through the old value of a state the algorithm does not trace (a
+    # delay line in a ``ShortTermState``; for a single-step VJP, also a hidden
+    # state that leaves the weight's hidden group), so the online gradient is
+    # exactly zero while BPTT's is not. At compile time the record is INFO and
+    # assumes the loss reads only the model outputs; the first gradient
+    # computation re-checks it against the outputs and states the loss reads
+    # and emits a WARNING if it holds (INFO under a multi-step VJP given one
+    # step: zero within that call only). Context: ``through`` (the states, a
+    # tuple of paths), ``stage`` (``'compile'`` or ``'gradient'``).
+    # ``ONLINE_GRADIENT_PARTIAL``: the weight also has a credited path to the
+    # loss, so its online gradient is not known to be zero, but the gradient
+    # omits the credit that the weight's influence carries through the old
+    # value of a non-hidden state, which can bias it (INFO, compile time).
+    # Context: ``through``, ``stage``.
+    ONLINE_GRADIENT_ZERO = 'online_gradient_zero'
+    ONLINE_GRADIENT_PARTIAL = 'online_gradient_partial'
+
+    # In-step reads of a new hidden value (#239)
+    #
+    # ``HIDDEN_NEW_READ_CUT`` (INFO): a hidden update reads another hidden
+    # state's new value, and the eligibility traces carry that read; the
+    # single-step learning signal holds it fixed (``context['cuts']``).
+    # ``HIDDEN_NEW_READ_DOUBLE_COUNT`` (ERROR): such reads cannot be
+    # separated (``context['conflicts']``); the signal of their sources
+    # (``context['blocked']``) stays the total derivative and can count a
+    # path twice. The reads of the other sources are still cut (#248).
+    HIDDEN_NEW_READ_CUT = 'hidden_new_read_cut'
+    HIDDEN_NEW_READ_DOUBLE_COUNT = 'hidden_new_read_double_count'
 
     # Structural observations (informational / partial)
     PRIMITIVE_INSIDE_NESTED_JIT = 'primitive_inside_nested_jit'
@@ -167,6 +224,12 @@ class DiagnosticKind(str, Enum):
 
     TRANSITION_TAIL_BOUNDED = 'transition_tail_bounded'
     HIDDEN_GROUP_MERGED = 'hidden_group_merged'
+    # ``HIDDEN_COUPLING_DROPPED``: a hidden state's update reads a value
+    # derived from another hidden state that cannot join its group (different
+    # shape or recurrence layer), so that cross-group term of the
+    # hidden-to-hidden Jacobian is dropped and online gradients deviate from
+    # BPTT (WARNING). An equation reading two such states directly raises.
+    HIDDEN_COUPLING_DROPPED = 'hidden_coupling_dropped'
     STATE_MISMATCH = 'state_mismatch'
     WEIGHT_IN_CONTROL_FLOW = 'weight_in_control_flow'
 

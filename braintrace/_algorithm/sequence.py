@@ -536,6 +536,18 @@ class SequenceDriverMixin:
         return brainstate.transform.for_loop(body, *xs)
 
 
+class _KeywordCall(brainstate.nn.Module):
+    """``update(args, kwargs)`` calls ``module(*args, **kwargs)``: keyword arguments as one
+    positional dict, which ``brainstate.transform.vmap`` can map (:class:`ETraceVmap`)."""
+
+    def __init__(self, module: brainstate.nn.Module) -> None:
+        super().__init__()
+        self.module = module
+
+    def update(self, args: tuple, kwargs: dict) -> Any:
+        return self.module(*args, **kwargs)
+
+
 class ETraceVmap(SequenceDriverMixin, brainstate.nn.Vmap):
     """Provide sequence drivers on a ``brainstate.nn.Vmap`` wrapper.
 
@@ -555,12 +567,36 @@ class ETraceVmap(SequenceDriverMixin, brainstate.nn.Vmap):
     would drive the **unbatched** learner and silently produce per-lane-wrong
     results.
 
+    Keyword arguments reach the wrapped learner mapped over the lane axis, as
+    ``jax.vmap`` maps them (axis 0): ``learner(x, modulator=m)`` takes one
+    modulator per lane, ``m`` of shape ``(batch, ...)`` (#265).
+
     Window mode is refused here -- see
     :meth:`SequenceDriverMixin.etrace_grad`.
     """
+
     __module__ = 'braintrace'
 
     _seq_is_vmapped = True
+
+    def __init__(self, module: brainstate.nn.Module, in_axes: Any = 0, out_axes: Any = 0,
+                 vmap_states: Any = None, vmap_out_states: Any = None, axis_name: Any = None,
+                 axis_size: Optional[int] = None) -> None:
+        options = dict(out_axes=out_axes, vmap_states=vmap_states, vmap_out_states=vmap_out_states,
+                       axis_name=axis_name, axis_size=axis_size)
+        super().__init__(module, in_axes=in_axes, **options)
+        # brainstate.transform.vmap takes no keyword arguments (#265): a second wrapper over the
+        # same states takes them as one positional dict, mapped over axis 0. Only its function is
+        # kept, so the module graph holds the learner once.
+        axes = tuple(in_axes) if isinstance(in_axes, (list, tuple)) else in_axes
+        self._vmapped_keywords = brainstate.nn.Vmap(_KeywordCall(module), in_axes=(axes, 0),
+                                                    **options).vmapped_fn
+
+    def update(self, *args: Any, **kwargs: Any) -> Any:
+        """Run every lane's step; keyword arguments are mapped over the lane axis (axis 0)."""
+        if not kwargs:
+            return super().update(*args)
+        return self._vmapped_keywords(args, kwargs)
 
     @property
     def _seq_param_states(self) -> Any:
@@ -573,3 +609,37 @@ class ETraceVmap(SequenceDriverMixin, brainstate.nn.Vmap):
     @property
     def _seq_vjp_method(self) -> Optional[str]:
         return getattr(self.module, 'vjp_method', None)
+
+    def reset_state(self, batch_size: Optional[int] = None, **kwargs: Any) -> None:
+        """Reset every lane's eligibility traces and the running index.
+
+        ``brainstate.nn.Vmap`` inherits the no-op ``Module.reset_state``, so
+        without this a batched learner kept the previous sequence's traces and
+        every call after the first started from them. The wrapped learner's
+        ``reset_state`` zeroes its traces with ``zeros_like``, which keeps the
+        lane axis that ``compile(..., vmap=True)`` gave them, so this delegates
+        to it. Like the learner's own ``reset_state``, it leaves the model's
+        hidden states alone.
+
+        Parameters
+        ----------
+        batch_size : int, optional
+            Must be ``None``: the lane axis is fixed by
+            ``compile(..., batch_size=...)``, and a batch size here would put a
+            second batch axis in front of it.
+        **kwargs
+            Passed to the wrapped learner's ``reset_state``.
+
+        Raises
+        ------
+        ValueError
+            If ``batch_size`` is not ``None``.
+        """
+        if batch_size is not None:
+            raise ValueError(
+                f'ETraceVmap.reset_state(batch_size={batch_size!r}): the lane '
+                f'axis is fixed by compile(..., vmap=True, batch_size=...), and '
+                f'the traces already carry it; call reset_state() without '
+                f'batch_size.'
+            )
+        self.module.reset_state(**kwargs)  # type: ignore[attr-defined]

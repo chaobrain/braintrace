@@ -1287,3 +1287,303 @@ class TestDiagonalRegression(unittest.TestCase):
             spec, lambda m: braintrace.D_RTRL(m, vjp_method='multi-step'), xs, 3)
         g_snap = _grads(spec, _snap(3), xs, 3)
         assert_gradients_differ(g_diag, g_snap, min_rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# loops on the hidden path: a rolled scan gets the unrolled pattern (#210)
+# ---------------------------------------------------------------------------
+
+#: Every hidden-only scan rolled (the L11 default brainspike's ``Online`` uses
+#: is ``hidden_scan_unroll_limit=1``; ``0`` also rolls length-1 scans), and
+#: every ETP-relevant scan unrolled, since SnAp-n refuses a descended one.
+_ROLLED = braintrace.ControlFlowPolicy(scan_unroll_limit=64, hidden_scan_unroll_limit=0)
+_UNROLLED = braintrace.ControlFlowPolicy(scan_unroll_limit=64)
+_SUBSTEP_N = 6
+
+
+class _SubstepNeuron(brainstate.nn.Module):
+    """A two-state neuron integrated in ``k`` element-wise Euler substeps of
+    one ``lax.scan`` (the #201 shape). An input projection drives it and, with
+    ``ring``, a sparse ring recurrence (offsets 0 and 1) computed before the
+    scan, which the scan reads as a constant."""
+
+    def __init__(self, k, ring=False, n_in=N_IN, n=_SUBSTEP_N, seed=0):
+        super().__init__()
+        self.k, self.ring = k, ring
+        mask = np.eye(n) + np.roll(np.eye(n), 1, axis=1)  # q -> q, q + 1
+        self.csr = brainevent.CSR.fromdense(jnp.asarray(mask, dtype=brainstate.environ.dftype()))
+        nnz = int(mask.sum())
+        with brainstate.random.seed_context(seed):
+            self.win = brainstate.ParamState(0.5 * brainstate.random.randn(n_in, n))
+            if ring:
+                self.w = brainstate.ParamState(0.6 * brainstate.random.randn(nnz))
+        self.V = brainstate.HiddenState(jnp.zeros(n))
+        self.a = brainstate.HiddenState(jnp.zeros(n))
+
+    def update(self, x):
+        drive = braintrace.matmul(x, self.win.value)
+        if self.ring:
+            drive = drive + braintrace.sparse_matmul(
+                jnp.tanh(self.V.value), self.w.value, sparse_mat=self.csr)
+        h = 1.0 / self.k
+
+        def substep(c, _):
+            V, a = c
+            return (V + h * (-V + jnp.tanh(2 * V) - a + drive), a + h * (0.5 * V - a)), None
+
+        (self.V.value, self.a.value), _ = jax.lax.scan(
+            substep, (self.V.value, self.a.value), None, length=self.k)
+        return jax.nn.sigmoid(self.V.value)
+
+
+def _substep_spec(k, ring):
+    keys = (('win',), ('w',)) if ring else (('win',),)
+    return om.ModelSpec(factory=lambda: _SubstepNeuron(k, ring=ring), etp_param_keys=keys,
+                        plain_param_keys=())
+
+
+def _snap_at(n, policy):
+    return lambda m: braintrace.SnAp(m, n=n, vjp_method='multi-step', control_flow=policy)
+
+
+def _k_by_path(algo):
+    """``hidden path -> (K, conservative)`` of a compiled SnAp-n algorithm."""
+    out = {}
+    for g in algo.graph.hidden_groups:
+        k = 1 if g.snap is None else g.snap.num_neighbour
+        conservative = False if g.snap is None else g.snap.conservative
+        for p in g.hidden_paths:
+            out[p] = (k, conservative)
+    return out
+
+
+def _rolled_scans(algo):
+    """Top-level loops left rolled in the compiled transition."""
+    return sum(e.primitive.name in ('scan', 'while')
+               for e in algo.graph.module_info.jaxpr.eqns)
+
+
+def _zoo():
+    """Every oracle model whose constructor takes defaults, plus the substep
+    neuron at the SnAp-relevant shapes."""
+    import inspect
+    specs = {}
+    for name, fn in inspect.getmembers(om, inspect.isfunction):
+        if name.startswith('_') or fn.__module__ != om.__name__:
+            continue
+        sig = inspect.signature(fn)
+        if any(p.default is inspect.Parameter.empty for p in sig.parameters.values()):
+            continue
+        spec = fn()
+        if isinstance(spec, om.ModelSpec):
+            n_in = sig.parameters.get('n_in')
+            n_rec = sig.parameters.get('n_rec')
+            dims = [p.default for p in (n_in, n_rec) if p is not None] + [N_IN, 4, 5]
+            specs[name] = (spec, dims)
+    for k in (2, 4, 17):
+        for ring in (False, True):
+            specs[f'substep_k{k}_{"ring" if ring else "input"}'] = (_substep_spec(k, ring), [N_IN])
+    return specs
+
+
+def _compile_or_none(spec, dims, n, policy):
+    """The compiled algorithm, trying each candidate input width; ``None``
+    when SnAp-n does not compile on the model at any."""
+    import brainunit as u
+    for d in dims:
+        xs = spec.make_inputs(2, d, seed=0)
+        try:
+            with brainstate.environ.context(dt=0.1 * u.ms):  # the SNN layers read dt
+                return _compiled(spec, _snap_at(n, policy), xs)
+        except Exception:  # noqa: BLE001 -- a model SnAp-n refuses is skipped
+            continue
+    return None
+
+
+class TestRolledLoopsKeepThePattern:
+    """A rolled weight-free substep scan used to widen SnAp-n to all positions
+    (#210): the position analysis did not look inside it. It now walks the
+    body with the same per-equation rule, so the pattern is the unrolled one,
+    or a superset of it where what is reached or live differs between
+    iterations (on the models here, the unrolled one)."""
+
+    def test_issue_210_substep_neuron_keeps_k_1_when_rolled(self):
+        # the #201 two-state neuron, 6 positions, element-wise substeps
+        for k, policy in [(4, _ROLLED), (17, braintrace.ControlFlowPolicy())]:
+            spec = _substep_spec(k, ring=False)
+            algo = _compiled(spec, _snap_at(2, policy), spec.make_inputs(2, N_IN))
+            assert _rolled_scans(algo) == 1
+            (g,) = algo.graph.hidden_groups
+            assert g.hidden_paths == [('V',), ('a',)]
+            assert g.snap.num_neighbour == 1 and not g.snap.conservative, g.snap.reason
+            kinds = [r.kind for r in algo.graph.diagnostics]
+            assert DiagnosticKind.SNAP_PATTERN_CONSERVATIVE not in kinds
+
+    def test_a_ring_before_a_rolled_scan_keeps_its_k_of_n(self):
+        for n in (2, 3, 4):
+            spec = _substep_spec(17, ring=True)
+            algo = _compiled(spec, _snap_at(n, braintrace.ControlFlowPolicy()),
+                             spec.make_inputs(2, N_IN))
+            assert _rolled_scans(algo) == 1
+            (g,) = algo.graph.hidden_groups
+            assert not g.snap.conservative, g.snap.reason
+            assert g.snap.num_neighbour == min(n, _SUBSTEP_N)
+
+    def test_rolled_k_equals_unrolled_k_on_every_model(self):
+        zoo = _zoo()
+        compared, rolled_only, rolled_both = [], set(), set()
+        for name, (spec, dims) in zoo.items():
+            for n in (2, 3):
+                rolled = _compile_or_none(spec, dims, n, _ROLLED)
+                unrolled = _compile_or_none(spec, dims, n, _UNROLLED)
+                # every model compiles under both policies: none drops out of
+                # the comparison unnoticed
+                assert rolled is not None and unrolled is not None, (name, n)
+                k_rolled, k_unrolled = _k_by_path(rolled), _k_by_path(unrolled)
+                assert set(k_rolled) == set(k_unrolled), name
+                for p in k_rolled:
+                    # soundness first: never smaller than the unrolled pattern
+                    assert k_rolled[p][0] >= k_unrolled[p][0], (name, n, p)
+                    assert k_rolled[p] == k_unrolled[p], (name, n, p, k_rolled[p], k_unrolled[p])
+                compared.append((name, n))
+                if _rolled_scans(rolled) > _rolled_scans(unrolled):
+                    rolled_only.add(name)
+                elif _rolled_scans(rolled):
+                    rolled_both.add(name)
+        # pinned counts (35 models x n = 2, 3, and the rolled sets below): a zoo
+        # change must update them, so no model leaves the comparison unnoticed
+        assert len(compared) == 2 * len(zoo) == 70, len(compared)
+        # the comparisons that hold a rolled loop: the substep neurons, rolled
+        # only under the rolled policy, and a 'while', rolled under both
+        assert rolled_only == {name for name in zoo if name.startswith('substep_')}, rolled_only
+        assert rolled_both == {'while_settle_rnn'}, rolled_both
+
+    # the 12 substep comparisons of the sweep that hold a rolled loop; the
+    # 'while' model is rolled under both policies, so it is not compared here
+    @pytest.mark.parametrize('n', [2, 3])
+    @pytest.mark.parametrize('ring', [False, True], ids=['input', 'ring'])
+    @pytest.mark.parametrize('k', [2, 4, 17])
+    def test_snap_gradients_rolled_equal_unrolled_f64(self, k, ring, n):
+        with brainstate.environ.context(precision=64):
+            spec = _substep_spec(k, ring)
+            xs = spec.make_inputs(T, N_IN, seed=1)
+            g_rolled = _grads(spec, _snap_at(n, _ROLLED), xs, 3)
+            g_unrolled = _grads(spec, _snap_at(n, _UNROLLED), xs, 3)
+            assert set(g_rolled) == set(g_unrolled)
+            for key in g_rolled:
+                a, b = np.asarray(g_rolled[key]), np.asarray(g_unrolled[key])
+                np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12 * np.abs(b).max())
+            assert np.abs(np.asarray(g_unrolled[('win',)])).max() > 1e-4
+
+    def test_a_mixing_equation_inside_a_rolled_loop_stays_conservative(self):
+        # a weight-free scan applying a constant ring matrix every substep
+        ring = jnp.asarray(np.roll(np.eye(_SUBSTEP_N), 1, axis=1) + np.eye(_SUBSTEP_N))
+
+        class Net(_SubstepNeuron):
+            def update(self, x):
+                drive = braintrace.matmul(x, self.win.value)
+
+                def substep(V, _):
+                    return 0.5 * V + 0.1 * jnp.tanh(V @ ring) + drive, None
+
+                self.V.value, _ = jax.lax.scan(substep, self.V.value, None, length=17)
+                return self.V.value
+
+        spec = om.ModelSpec(factory=lambda: Net(17), etp_param_keys=(('win',),),
+                            plain_param_keys=())
+        algo = _compiled(spec, _snap_at(2, braintrace.ControlFlowPolicy()),
+                         spec.make_inputs(2, N_IN))
+        g = next(g for g in algo.graph.hidden_groups if ('V',) in g.hidden_paths)
+        assert g.snap.conservative
+        assert "inside a 'scan' body" in g.snap.reason, g.snap.reason
+
+
+# ---------------------------------------------------------------------------
+# spiking neurons: braintools' surrogate spike is position-preserving (#219)
+# ---------------------------------------------------------------------------
+
+def _surrogates():
+    """Every braintools surrogate that constructs with its defaults."""
+    import inspect
+    import braintools
+    found = {c for c in vars(braintools.surrogate).values()
+             if inspect.isclass(c) and issubclass(c, braintools.surrogate.Surrogate)
+             and c is not braintools.surrogate.Surrogate}
+    return sorted(found, key=lambda c: c.__name__)
+
+
+class _SpikingSubstepNeuron(_SubstepNeuron):
+    """The substep neuron with a surrogate spike and a soft reset in every
+    substep; with ``ring``, the spikes drive the sparse ring recurrence."""
+
+    def __init__(self, k, ring=False, spike=None, **kwargs):
+        super().__init__(k, ring=ring, **kwargs)
+        import braintools
+        self.spike = braintools.surrogate.Sigmoid(alpha=4.0) if spike is None else spike
+
+    def update(self, x):
+        drive = braintrace.matmul(x, self.win.value)
+        if self.ring:
+            drive = drive + braintrace.sparse_matmul(
+                self.spike(self.V.value - 0.5), self.w.value, sparse_mat=self.csr)
+        h = 1.0 / self.k
+
+        def substep(c, _):
+            V, a = c
+            s = self.spike(V - 0.5)
+            return (V + h * (-V - a + 2.0 * drive) - 0.3 * s,
+                    a + h * (0.5 * V - a) + 0.1 * s), None
+
+        (self.V.value, self.a.value), _ = jax.lax.scan(
+            substep, (self.V.value, self.a.value), None, length=self.k)
+        return jax.nn.sigmoid(self.V.value) + self.spike(self.V.value - 0.5)
+
+
+def _spiking_spec(k, ring, spike=None):
+    keys = (('win',), ('w',)) if ring else (('win',),)
+    return om.ModelSpec(factory=lambda: _SpikingSubstepNeuron(k, ring=ring, spike=spike),
+                        etp_param_keys=keys, plain_param_keys=())
+
+
+class TestSpikingNeurons:
+    """A surrogate spike no longer widens SnAp-n to every position (#219): a
+    spiking neuron gets the pattern of its recurrence, rolled or unrolled."""
+
+    @pytest.mark.parametrize('surrogate', _surrogates(), ids=lambda c: c.__name__)
+    def test_every_braintools_surrogate_keeps_k_1(self, surrogate):
+        # through the compiler, so a surrogate whose spike traces to another
+        # primitive, or through a wrapper the compiler does not inline, fails here
+        for k, policy in [(4, _ROLLED), (1, _UNROLLED)]:
+            spec = _spiking_spec(k, ring=False, spike=surrogate())
+            algo = _compiled(spec, _snap_at(2, policy), spec.make_inputs(2, N_IN))
+            (g,) = algo.graph.hidden_groups
+            assert not g.snap.conservative, (surrogate.__name__, g.snap.reason)
+            assert g.snap.num_neighbour == 1
+
+    @pytest.mark.parametrize('k', [1, 17])
+    def test_a_feedforward_spiking_neuron_equals_bptt(self, k):
+        # K = 1 holds the whole trace of a position-diagonal transition
+        with brainstate.environ.context(precision=64):
+            spec = _spiking_spec(k, ring=False)
+            xs = spec.make_inputs(T, N_IN, seed=1)
+            assert _k_by_path(_compiled(spec, _snap_at(2, _ROLLED), xs)) == {
+                ('V',): (1, False), ('a',): (1, False)}
+            bptt = bptt_param_gradients(spec.factory, xs)
+            g = _grads(spec, _snap_at(2, _ROLLED), xs, 1)
+            assert np.abs(np.asarray(bptt[('win',)])).max() > 1e-3
+            assert _rel_etp(g, bptt, spec) < 1e-12
+
+    @pytest.mark.parametrize('n', [2, 3])
+    def test_a_spiking_ring_gets_the_ring_pattern_rolled_and_unrolled(self, n):
+        with brainstate.environ.context(precision=64):
+            spec = _spiking_spec(17, ring=True)
+            xs = spec.make_inputs(T, N_IN, seed=1)
+            for policy in (_ROLLED, _UNROLLED):
+                k_by_path = _k_by_path(_compiled(spec, _snap_at(n, policy), xs))
+                assert set(k_by_path.values()) == {(n, False)}, k_by_path
+            g_rolled = _grads(spec, _snap_at(n, _ROLLED), xs, 3)
+            g_unrolled = _grads(spec, _snap_at(n, _UNROLLED), xs, 3)
+            for key in g_unrolled:
+                a, b = np.asarray(g_rolled[key]), np.asarray(g_unrolled[key])
+                np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12 * np.abs(b).max())
+            assert np.abs(np.asarray(g_unrolled[('w',)])).max() > 1e-4

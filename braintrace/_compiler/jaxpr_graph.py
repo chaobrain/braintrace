@@ -40,12 +40,36 @@ from braintrace._compatible_imports import (
     is_jit_primitive,
     new_var,
 )
+from braintrace._op import is_etp_primitive
 
 # A jaxpr equation input: either a variable or an inlined constant. JAX spells
 # this ``Atom``, but that name is private and has moved between releases, so the
 # union is written out here (mirroring ``_compatible_imports``' policy of not
 # depending on private JAX paths).
 Atom: TypeAlias = Union[Var, Literal]
+
+# Recurrent-weight mixing primitives -- dense / convolutional weights -- whose
+# consumption of a hidden state is a genuine *cross-position* coupling, i.e. that
+# can make ``h_i^t`` depend on ``h_j^{t-1}`` for ``i != j`` through a learned or
+# fixed recurrent weight. The default ("without recurrence") grouping mode
+# excludes these (when they read the hidden state) from the hidden-to-hidden
+# transition so it stays position-diagonal.
+#
+# This set is deliberately narrow: it does NOT list within-position
+# reductions/gathers (e.g. the ``gather`` that splits a stacked
+# ``HiddenGroupState`` such as an ALIF ``('neu', 'st')`` into its ``V``/``a``
+# components over the ``num_state`` axis). Those operate *within* a position and
+# must stay in the transition -- excluding them would drop a real, diagonal
+# ``D^t`` term and corrupt the grouped-state transition. The ETP mixing
+# primitives (``etp_mv``/``etp_mm``/``etp_conv``) are handled separately by the
+# ETP-boundary skip in ``hidden_group.JaxprEvalForHiddenGroup._eval_eqn``.
+# Membership makes an equation a *candidate*: the hidden-group pass keeps a
+# ``dot_general`` that provably contracts no position axis (#213), while the
+# other passes still treat every member as mixing (conservative).
+# It lives in this leaf module so every pass can import it at module level.
+_RECURRENT_WEIGHT_MIXING_PRIMITIVES = frozenset({
+    'dot_general', 'conv_general_dilated',
+})
 
 __all__ = [
     'build_producer_map',
@@ -135,21 +159,74 @@ def _contains_jit_eqn(jaxpr: Jaxpr) -> bool:
     return any(is_jit_primitive(eqn) for eqn in jaxpr.eqns)
 
 
-def _sub_closed_jaxprs(eqn: JaxprEqn) -> Iterator[ClosedJaxpr]:
-    """Yield the ``ClosedJaxpr`` bodies of a control-flow equation.
+def _closed_body(body: Any) -> Optional[ClosedJaxpr]:
+    """Normalize open bodies on JAX versions with distinct jaxpr classes."""
+    if isinstance(body, ClosedJaxpr):
+        return body
+    if isinstance(body, Jaxpr):
+        return ClosedJaxpr(body, [])
+    return None
 
-    Covers ``scan`` (``jaxpr``), ``while`` (``cond_jaxpr``/``body_jaxpr``),
-    and ``cond`` (``branches``). ``call_jaxpr`` (custom-derivative calls) is
-    deliberately excluded: those bodies carry derivative semantics and are
-    never rewritten by :func:`inline_jit_calls`.
+
+def _sub_closed_jaxprs(eqn: JaxprEqn) -> Iterator[ClosedJaxpr]:
+    """Yield the jaxpr bodies held in the ``jaxpr``, ``cond_jaxpr``,
+    ``body_jaxpr`` and ``branches`` params of an equation.
+
+    These include closed bodies of ``scan``, ``while`` and ``cond``, and open
+    bodies of ``checkpoint`` (``remat2``), ``shard_map`` and ``run_state``.
+    Open bodies are wrapped on older JAX, whose two jaxpr classes are distinct.
+    ``call_jaxpr`` (custom-derivative calls) is deliberately excluded: those
+    bodies carry derivative semantics and are never rewritten by
+    :func:`inline_jit_calls`.
     """
     for key in ('jaxpr', 'cond_jaxpr', 'body_jaxpr'):
-        sub = eqn.params.get(key)
-        if isinstance(sub, ClosedJaxpr):
+        sub = _closed_body(eqn.params.get(key))
+        if sub is not None:
             yield sub
     for b in eqn.params.get('branches', ()) or ():
         if isinstance(b, ClosedJaxpr):
             yield b
+
+
+def _body_has_etp(jaxpr: Jaxpr) -> bool:
+    """``True`` when an ETP primitive appears in ``jaxpr`` or any nested
+    control-flow body inside it."""
+    for eqn in jaxpr.eqns:
+        if is_etp_primitive(eqn.primitive):
+            return True
+        for sub in _sub_closed_jaxprs(eqn):
+            if _body_has_etp(sub.jaxpr):
+                return True
+    return False
+
+
+def _is_etp_relevant(eqn: JaxprEqn) -> bool:
+    """Whether a ``scan`` can hold an ETP relation.
+
+    A scan is ETP-relevant iff its body (recursively) holds an ETP primitive.
+    A weight that any other scan consumes is read through plain ops only,
+    exactly like a plain use at top level, so the scan holds no relation
+    (issue #209). Scan descent (:mod:`.scan_descent`) only considers
+    ETP-relevant scans. The unroller (:mod:`.canonicalize`) may keep any
+    other scan rolled, and the hidden-group pass embeds it whole as an opaque
+    transition node, its weights being constants of that node
+    (``base.check_unsupported_op``).
+
+    Parameters
+    ----------
+    eqn : JaxprEqn
+        The scan equation.
+
+    Returns
+    -------
+    bool
+        ``True`` when descent (or unrolling) must consider this scan; also
+        when the equation carries no body to inspect.
+    """
+    body = eqn.params.get('jaxpr')
+    if body is None:
+        return True
+    return _body_has_etp(body.jaxpr)
 
 
 def _contains_jit(jaxpr: Jaxpr) -> bool:
@@ -164,16 +241,69 @@ def _contains_jit(jaxpr: Jaxpr) -> bool:
     return False
 
 
-def _inline_jits_in_control_flow_params(eqn: JaxprEqn) -> Optional[dict]:
+#: Equations whose ``jaxpr`` param is an *open* jaxpr, which may not hold
+#: constants (JAX's ``remat_jvp`` asserts it has no constvars). Since JAX 0.11
+#: ``ClosedJaxpr`` and ``Jaxpr`` are one class, so the type does not tell an
+#: open body from a closed one. A jit inlined into one of these bodies has its
+#: constants hoisted into leading operands of the equation (#251).
+_OPEN_BODY_CALLS = frozenset({'remat2', 'remat', 'checkpoint'})
+
+#: Equations whose body params are closed jaxprs that may gain constants.
+_CLOSED_BODY_PRIMITIVES = frozenset({'scan', 'while', 'cond'})
+
+
+def _open_body(closed: ClosedJaxpr, template: Jaxpr) -> Jaxpr:
+    """*closed* as an open jaxpr: its constvars become leading invars."""
+    body = closed.jaxpr
+    debug_info = getattr(template, 'debug_info', None)
+    if debug_info is not None:
+        debug_info = debug_info._replace(arg_names=None)
+    return Jaxpr(
+        constvars=[],
+        invars=[*body.constvars, *body.invars],
+        outvars=list(body.outvars),
+        eqns=list(body.eqns),
+        effects=body.effects,
+        debug_info=debug_info,
+    )
+
+
+def _inline_jits_in_control_flow_params(eqn: JaxprEqn) -> Optional[tuple]:
     """Rewrite a control-flow eqn's body params so jit calls inside them are
-    inlined; return the new params dict, or ``None`` when every body is
-    already jit-free (so the caller can keep the eqn by identity)."""
+    inlined.
+
+    Returns ``(params, hoisted)``, or ``None`` when every body is already
+    jit-free (so the caller can keep the eqn by identity). ``hoisted`` lists
+    ``(constvar, value)`` pairs the caller must bind and prepend to the
+    equation's operands: the constants of jits inlined into the open body of a
+    checkpoint (:data:`_OPEN_BODY_CALLS`, #251). A ``scan``/``while``/``cond``
+    body is closed and keeps its new constants. Any other equation with a body
+    keeps a jit whose constants it could not hold.
+    """
+    name = eqn.primitive.name
     new_params = dict(eqn.params)
     changed = False
+    hoisted: List[tuple] = []
     for key in ('jaxpr', 'cond_jaxpr', 'body_jaxpr'):
         sub = new_params.get(key)
-        if isinstance(sub, ClosedJaxpr) and _contains_jit(sub.jaxpr):
-            new_params[key] = inline_jit_calls(sub)
+        closed = _closed_body(sub)
+        if closed is not None and _contains_jit(closed.jaxpr):
+            inlined = inline_jit_calls(closed)
+            if name in _OPEN_BODY_CALLS and key == 'jaxpr':
+                hoisted.extend(zip(inlined.jaxpr.constvars, inlined.consts))
+                inlined = _open_body(inlined, closed.jaxpr)
+                prevent_cse = new_params.get('prevent_cse')
+                if isinstance(prevent_cse, tuple):
+                    # as JAX does for the constants it hoists (ad_checkpoint)
+                    new_params['prevent_cse'] = (False,) * len(hoisted) + prevent_cse
+            elif name not in _CLOSED_BODY_PRIMITIVES and len(inlined.consts) > len(getattr(sub, 'consts', ())):
+                continue  # an open body of another kind: leave its jits
+            # Keep the original open/closed protocol for non-checkpoint bodies.
+            if (not isinstance(sub, ClosedJaxpr)
+                    and isinstance(inlined, ClosedJaxpr)):
+                new_params[key] = inlined.jaxpr
+            else:
+                new_params[key] = inlined
             changed = True
     branches = new_params.get('branches')
     if branches is not None:
@@ -185,7 +315,7 @@ def _inline_jits_in_control_flow_params(eqn: JaxprEqn) -> Optional[dict]:
         if any(nb is not ob for nb, ob in zip(new_branches, branches)):
             new_params['branches'] = new_branches
             changed = True
-    return new_params if changed else None
+    return (new_params, hoisted) if changed else None
 
 
 def inline_jit_calls(closed_jaxpr: ClosedJaxpr) -> ClosedJaxpr:
@@ -244,6 +374,16 @@ def inline_jit_calls(closed_jaxpr: ClosedJaxpr) -> ClosedJaxpr:
     extra_consts: List[Any] = []
     new_eqns: List[JaxprEqn] = []
 
+    def hoist(pairs: Sequence[tuple]) -> List[Var]:
+        """Bind hoisted ``(constvar, value)`` pairs as fresh outer constvars."""
+        fresh_vars = []
+        for cv, cval in pairs:
+            fresh = new_var('', cv.aval)
+            extra_constvars.append(fresh)
+            extra_consts.append(cval)
+            fresh_vars.append(fresh)
+        return fresh_vars
+
     def splice(inner_closed: ClosedJaxpr, call_arg_atoms: Sequence[Atom]) -> List[Any]:
         """Inline one jit body with every internal var freshened; return the
         body's (resolved) output atoms.
@@ -283,9 +423,10 @@ def inline_jit_calls(closed_jaxpr: ClosedJaxpr) -> ClosedJaxpr:
                     outvars=fresh_outvars,
                 )
                 # a control-flow eqn inside a jit body may itself hide jits
-                new_params = _inline_jits_in_control_flow_params(eqn)
-                if new_params is not None:
-                    replace_kwargs['params'] = new_params
+                rewritten = _inline_jits_in_control_flow_params(eqn)
+                if rewritten is not None:
+                    replace_kwargs['params'] = rewritten[0]
+                    replace_kwargs['invars'] = [*hoist(rewritten[1]), *replace_kwargs['invars']]
                 new_eqns.append(eqn.replace(**replace_kwargs))
         return [res(v) for v in inner.outvars]
 
@@ -298,10 +439,11 @@ def inline_jit_calls(closed_jaxpr: ClosedJaxpr) -> ClosedJaxpr:
             for outer_ov, out_atom in zip(eqn.outvars, outs):
                 top_subst[outer_ov] = out_atom
         else:
-            new_params = _inline_jits_in_control_flow_params(eqn)
+            rewritten = _inline_jits_in_control_flow_params(eqn)
             new_invars = [resolve_top(v) for v in eqn.invars]
-            if new_params is not None:
-                new_eqns.append(eqn.replace(invars=new_invars, params=new_params))
+            if rewritten is not None:
+                new_eqns.append(eqn.replace(
+                    invars=[*hoist(rewritten[1]), *new_invars], params=rewritten[0]))
             elif all(a is b for a, b in zip(new_invars, eqn.invars)):
                 new_eqns.append(eqn)
             else:
