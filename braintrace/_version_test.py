@@ -168,3 +168,28 @@ class TestBackendExtrasSurviveTheCoreDependency:
         for extra in BACKEND_EXTRAS:
             for dep in optional[extra]:
                 assert '>=' not in dep, (extra, dep)
+
+
+class TestBrainpyIsAnOptionalExtra:
+    """brainpy backs only the deprecated ``braintrace.nn`` forwards to
+    ``brainpy.state``, so it is the ``brainpy`` extra, not a core dependency
+    (#267)."""
+
+    @staticmethod
+    def _brainpy(requirements):
+        # `\b` also catches `brainpy-state`, but not an unrelated `brainpylib`.
+        return [r for r in requirements if re.match(r'\s*brainpy\b', r)]
+
+    def test_brainpy_is_not_a_core_dependency(self):
+        deps = _load_pyproject()['project']['dependencies']
+        assert not self._brainpy(deps), deps
+
+    def test_requirements_txt_does_not_list_brainpy(self):
+        if not REQUIREMENTS.is_file():
+            pytest.skip('requirements.txt not available (wheel install)')
+        lines = REQUIREMENTS.read_text(encoding='utf-8').splitlines()
+        assert not self._brainpy(lines), lines
+
+    def test_brainpy_extra_keeps_the_floor(self):
+        optional = _load_pyproject()['project']['optional-dependencies']
+        assert optional['brainpy'] == ['brainpy>=2.9.0']

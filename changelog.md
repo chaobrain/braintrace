@@ -1,6 +1,20 @@
 # Release Notes
 
 
+## Unreleased
+
+### Behavior changes
+
+- **brainpy is an optional extra (#267).** braintrace no longer installs
+  brainpy: it was a core dependency, but only the deprecated forwards
+  `braintrace.nn.IF`, `LIF`, `ALIF`, `Expon`, `Alpha`, `DualExpon`, `STP` and
+  `STD` use it, through a lazy import of `brainpy.state`. It is now the
+  `brainpy` extra, with the same floor (`brainpy>=2.9.0`). Without brainpy,
+  those forwards still emit their `DeprecationWarning`, then raise an
+  `ImportError` that names the extra. Code that uses them, or `brainpy.state`
+  directly, needs `pip install "braintrace[brainpy]"` (or brainpy itself).
+
+
 ## Version 0.3.1
 
 A fix release for batched and online learners. A batched learner (`compile(...,

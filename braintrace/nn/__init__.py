@@ -38,7 +38,8 @@ The exported building blocks fall into four groups:
 Activation, normalisation and pooling layers are intentionally not
 re-implemented here; accessing them through ``braintrace.nn`` emits a
 :class:`DeprecationWarning` and forwards to :mod:`brainstate.nn` /
-:mod:`brainpy.state`.
+:mod:`brainpy.state`. The :mod:`brainpy.state` forwards need the optional
+``brainpy`` extra (``pip install "braintrace[brainpy]"``).
 """
 
 from __future__ import annotations
@@ -104,7 +105,14 @@ def __getattr__(name: str) -> Any:
             DeprecationWarning,
             stacklevel=2
         )
-        import brainpy.state
+        try:
+            import brainpy.state
+        except ImportError as e:
+            raise ImportError(
+                f'braintrace.nn.{name} forwards to brainpy.state.{name}, and brainpy.state '
+                f'could not be imported. brainpy is an optional dependency of braintrace; '
+                f'install it with: pip install "braintrace[brainpy]"'
+            ) from e
         return getattr(brainpy.state, name)
 
     if name in _DEPRECATED_TO_BRAINSTATE_NN:
