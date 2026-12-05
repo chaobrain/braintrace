@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Author: Chaoming Wang <chao.brain@qq.com>
+# Author: Chaoming Wang <chaobrain@foxmail.com>
 # Copyright: 2024, Chaoming Wang
 # Date: 2024-04-03
 #

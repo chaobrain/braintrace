@@ -1,4 +1,4 @@
-# Copyright 2024 BDP Ecosystem Limited. All Rights Reserved.
+# Copyright 2024 BrainX Ecosystem Limited. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Author: Chaoming Wang <chao.brain@qq.com>
+# Author: Chaoming Wang <chaobrain@foxmail.com>
 # Date: 2024-04-03
 # Copyright: 2024, Chaoming Wang
 # ==============================================================================
