@@ -4,6 +4,7 @@ matplotlib
 psutil  # examples/003-snn-memory-and-speed-evaluation-*.py read host RSS on the CPU backend
 
 
+brainpy>=2.9.0  # optional extra (#267); the deprecated braintrace.nn forwards, their tests and the examples use it
 pytest
 pytest-cov  # coverage measurement + Codecov XML report
 pytest-xdist  # parallel test execution (-n); memory bound lives in conftest.py

@@ -26,6 +26,10 @@ Two concerns, both owned by the package root:
   ``__dir__``.
 """
 
+import pathlib
+import subprocess
+import sys
+
 import brainstate
 import jax
 import jax.numpy as jnp
@@ -207,6 +211,20 @@ def test_nn_forwarded_state_name_warns_and_resolves():
     with pytest.warns(DeprecationWarning):
         forwarded = nn.LIF
     assert forwarded is brainpy.state.LIF
+
+
+def test_package_imports_without_brainpy():
+    """brainpy is an optional extra (#267): only the deprecated
+    ``braintrace.nn`` forwards to ``brainpy.state`` use it, so importing the
+    package must not need it. Run in a fresh interpreter, where brainpy is not
+    already imported."""
+    package_root = pathlib.Path(braintrace.__file__).resolve().parent.parent
+    code = "import sys; sys.modules['brainpy'] = None; import braintrace, braintrace.nn"
+    proc = subprocess.run(
+        [sys.executable, '-c', code],
+        capture_output=True, text=True, cwd=package_root, timeout=600,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_nn_unknown_name_raises_attribute_error():

@@ -18,7 +18,10 @@ for gate operations.
    Activation, normalization, and pooling layers are intentionally **not**
    re-implemented here. Accessing them through ``braintrace.nn`` (e.g.
    ``braintrace.nn.LayerNorm``) emits a :class:`DeprecationWarning` and forwards
-   to ``brainstate.nn`` / ``brainpy.state``; use those packages directly.
+   to ``brainstate.nn`` / ``brainpy.state``; use those packages directly. The
+   ``brainpy.state`` forwards (``IF``, ``LIF``, ``ALIF``, ``Expon``, ``Alpha``,
+   ``DualExpon``, ``STP``, ``STD``) need brainpy, an optional extra:
+   ``pip install "braintrace[brainpy]"``.
 
 
 Linear Layers

@@ -30,6 +30,7 @@ fallthrough -- is pinned here.
 Spec: ``docs/specs/2026-08-07-e06-colocated-tests.md``.
 """
 
+import sys
 import warnings
 
 import brainpy.state
@@ -59,6 +60,19 @@ def test_brainstate_nn_forward_warns_and_resolves(name):
     assert obj is getattr(brainstate.nn, name)
     assert f'Use brainstate.nn.{name} instead.' in str(record[0].message)
     assert f'braintrace.nn.{name} is deprecated' in str(record[0].message)
+
+
+@pytest.mark.parametrize('name', nn._DEPRECATED_TO_BRAINPY_STATE)
+def test_brainpy_state_forward_without_brainpy_names_the_extra(name, monkeypatch):
+    """brainpy is an optional extra (#267). Without it the forward still warns,
+    then raises an ``ImportError`` that says which extra to install."""
+    monkeypatch.setitem(sys.modules, 'brainpy', None)
+    monkeypatch.setitem(sys.modules, 'brainpy.state', None)
+    with pytest.warns(DeprecationWarning, match=f'Use brainpy.state.{name} instead'):
+        with pytest.raises(ImportError, match=r'pip install "braintrace\[brainpy\]"') as info:
+            getattr(nn, name)
+    assert f'braintrace.nn.{name}' in str(info.value)
+    assert isinstance(info.value.__cause__, ImportError)
 
 
 def test_marker_sentinel_the_deprecated_lists_are_not_empty():
