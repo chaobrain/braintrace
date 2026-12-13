@@ -1,7 +1,13 @@
 # Release Notes
 
 
-## Unreleased
+## Version 0.4.0 (2026-12-13)
+
+A minor release: brainpy is no longer installed with braintrace (#267), and a
+batched learner maps keyword arguments over its lanes (#266). Code that uses
+the deprecated `braintrace.nn` neuron and synapse forwards, or `brainpy.state`
+directly, now needs `pip install "braintrace[brainpy]"`. The other
+requirements are those of 0.3.1.
 
 ### Behavior changes
 
@@ -13,6 +19,17 @@
   those forwards still emit their `DeprecationWarning`, then raise an
   `ImportError` that names the extra. Code that uses them, or `brainpy.state`
   directly, needs `pip install "braintrace[brainpy]"` (or brainpy itself).
+
+### Fixes
+
+- **A batched learner takes keyword arguments (#266).** A learner compiled
+  with `compile(..., vmap=True)` is an `ETraceVmap`, and
+  `brainstate.transform.vmap` refuses keyword arguments, so a call such as
+  `learner(x, modulator=m)` raised: a batched three-factor learner could not
+  take one modulator per lane. A call with keyword arguments now goes through
+  a second `brainstate.nn.Vmap` over the same module, which maps them over
+  axis 0, as `jax.vmap` does. The module graph still holds the learner once.
+  Calls without keyword arguments are unchanged.
 
 
 ## Version 0.3.1
